@@ -1,0 +1,92 @@
+---
+# Common variables for MicroK8s cluster setup
+
+# System packages
+system_packages:
+  - apt-transport-https
+  - ca-certificates
+  - curl
+  - gnupg
+  - lsb-release
+  - software-properties-common
+  - htop
+  - unzip
+  - jq
+
+# Kubernetes configuration
+kubernetes_version: "1.29"
+pod_network_cidr: "10.244.0.0/16"
+service_subnet_cidr: "10.96.0.0/12"
+
+# MicroK8s configuration
+microk8s_group: microk8s
+microk8s_plugins:
+  - dns
+  - hostpath-storage
+  # ingress: installed via Helm in ingress_observability.yml (conflicts with microk8s addon)
+  # prometheus: deprecated addon → enables duplicate observability stack; use observability.yml
+  - metrics-server
+  - registry
+
+# MetalLB (cluster LoadBalancer — replaces host NGINX)
+metallb_version: "0.14.8"
+metallb_namespace: metallb-system
+metallb_pool_name: public-pool
+metallb_l2_advertisement_name: public-l2
+# Single public IP (or CIDR) routed to the cluster; default matches inventory load_balancer_ip
+# MetalLB accepts range or CIDR; range matches MicroK8s addon format.
+metallb_address_pool: "{{ load_balancer_ip }}-{{ load_balancer_ip }}"
+
+# Ingress configuration
+ingress_class: "nginx"
+ingress_controller_replicas: "{{ 1 if (groups['microk8s_nodes'] | default([]) | length | int) < 2 else 2 }}"
+ingress_load_balancer_ip: "{{ load_balancer_ip }}"
+
+# Domain (override in inventory/hosts)
+domain_name: "{{ lookup('env', 'DOMAIN_NAME') | default('dev.taqseem.technovagancy.com', true) | trim }}"
+
+# Cert-manager configuration
+certmanager_version: "v1.13.3"
+certmanager_namespace: "cert-manager"
+# Must match ClusterIssuer names in cert_manager.yml: letsencrypt-prod | letsencrypt-staging
+letsencrypt_environment: prod
+cert_manager_cluster_issuer: "letsencrypt-{{ letsencrypt_environment }}"
+cert_manager_replicas: "{{ 1 if (groups['microk8s_nodes'] | default([]) | length | int) < 2 else 2 }}"
+cluster_issuer_email: "{{ lookup('env', 'CLUSTER_ISSUER_EMAIL') | default('admin@technovagancy.com', true) | trim }}"
+
+# Observability configuration
+# Logs: default = Loki + Promtail (observability.yml) + Grafana Explore.
+# Set true to also deploy Elasticsearch + Kibana + Fluent Bit (log_aggregation.yml, namespace logging).
+enable_log_aggregation: false
+prometheus_helm_release: prometheus
+prometheus_namespace: "monitoring"
+# Service created by Helm release "prometheus" (kube-prometheus-stack)
+prometheus_k8s_service: "prometheus-kube-prometheus-prometheus"
+grafana_namespace: "monitoring"
+grafana_admin_user: "admin"
+# Ingress/TLS hostname for Grafana (override in inventory or GRAFANA_HOST env)
+grafana_host: "{{ lookup('env', 'GRAFANA_HOST') | default('grafana.dev.taqseem.technovagancy.com', true) | trim }}"
+grafana_url: "https://{{ grafana_host }}"
+grafana_chart_version: "8.8.2"
+grafana_helm_timeout: "20m"
+
+# Sample app configuration
+sample_app_namespace: "default"
+sample_app_name: "hello-world"
+sample_app_replicas: 1
+
+# DNS configuration
+dns_provider: "cloudflare"  # or route53, digitalocean, etc.
+
+# Canonical cluster name (kubectl context, local kubeconfig file, log labels).
+# Override: export CLUSTER_NAME=taqseem-prod  OR  cluster_name=... in inventory/hosts
+cluster_name: "{{ lookup('env', 'CLUSTER_NAME') | default('taqseem-dev', true) | trim }}"
+cluster_name_safe: "{{ cluster_name | lower | regex_replace('[^a-z0-9.-]', '-') | regex_replace('[-.]+', '-') | regex_replace('^[-.]+|[-.]+$','') }}"
+
+# Local kubeconfig (generated from cluster_name)
+kubeconfig_context_name: "{{ cluster_name_safe }}"
+kubeconfig_cluster_name: "{{ cluster_name_safe }}-cluster"
+kubeconfig_user_name: "{{ cluster_name_safe }}-admin"
+kubeconfig_local_filename: "{{ cluster_name_safe }}_cluster_config"
+kubeconfig_merge_into_local: true
+kubeconfig_set_current_context: false

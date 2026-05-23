@@ -1,0 +1,414 @@
+---
+- name: Ensure MicroK8s API before sample app kubectl operations
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    for i in $(seq 1 30); do
+      if microk8s kubectl get nodes --request-timeout=15s --no-headers 2>/dev/null | grep -q Ready; then
+        exit 0
+      fi
+      sleep 5
+    done
+    exit 1
+  changed_when: false
+
+- name: Create sample app namespace
+  shell: microk8s kubectl create namespace {{ sample_app_namespace }} --dry-run=client -o yaml | microk8s kubectl apply --validate=false -f -
+  register: sample_app_ns_apply
+  retries: 5
+  delay: 15
+  until: sample_app_ns_apply.rc == 0
+
+- name: Create sample app values file
+  copy:
+    dest: /tmp/sample-app-helm-values.yaml
+    content: |
+      replicaCount: {{ sample_app_replicas }}
+      
+      image:
+        repository: nginx
+        tag: "1.21-alpine"
+        pullPolicy: IfNotPresent
+      
+      nameOverride: {{ sample_app_name }}
+      
+      service:
+        type: ClusterIP
+        port: 80
+        annotations:
+          prometheus.io/scrape: "true"
+          prometheus.io/port: "80"
+          prometheus.io/path: "/metrics"
+      
+      ingress:
+        enabled: true
+        className: {{ ingress_class }}
+        annotations:
+          cert-manager.io/cluster-issuer: {{ cert_manager_cluster_issuer }}
+          nginx.ingress.kubernetes.io/ssl-redirect: "true"
+          nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+          nginx.ingress.kubernetes.io/rate-limit: "100"
+          nginx.ingress.kubernetes.io/rate-limit-window: "1m"
+        hosts:
+          - host: {{ sample_app_name }}.{{ domain_name }}
+            paths:
+              - path: /
+                pathType: Prefix
+        tls:
+          - secretName: {{ sample_app_name }}-tls
+            hosts:
+              - {{ sample_app_name }}.{{ domain_name }}
+      
+      resources:
+        limits:
+          cpu: 500m
+          memory: 256Mi
+        requests:
+          cpu: 100m
+          memory: 128Mi
+
+      securityContext:
+        allowPrivilegeEscalation: true
+        runAsNonRoot: false
+        runAsUser: 0
+        capabilities:
+          drop: []
+          add:
+            - CHOWN
+      
+      autoscaling:
+        enabled: {{ (sample_app_replicas | int) > 1 }}
+        minReplicas: {{ sample_app_replicas }}
+        maxReplicas: {{ [sample_app_replicas | int * 3, 10] | max }}
+        targetCPUUtilizationPercentage: 80
+        targetMemoryUtilizationPercentage: 80
+      
+      nodeSelector:
+        environment: production
+      
+      tolerations:
+        - key: "node-role.kubernetes.io/master"
+          operator: "Exists"
+          effect: "NoSchedule"
+      
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                  - key: app.kubernetes.io/name
+                    operator: In
+                    values:
+                    - {{ sample_app_name }}
+                topologyKey: kubernetes.io/hostname
+      
+      app:
+        domain: {{ domain_name }}
+        grafanaHost: {{ grafana_host }}
+        clusterName: {{ cluster_name }}
+        environment: production
+      
+      healthCheck:
+        enabled: true
+        path: /health
+        initialDelaySeconds: 30
+        periodSeconds: 10
+        timeoutSeconds: 5
+        failureThreshold: 3
+        successThreshold: 1
+      
+      monitoring:
+        enabled: true
+        serviceMonitor:
+          enabled: true
+          namespace: {{ prometheus_namespace }}
+          interval: 30s
+          path: /metrics
+        prometheusRule:
+          enabled: true
+          namespace: {{ prometheus_namespace }}
+      
+      logging:
+        enabled: true
+        level: info
+        format: json
+      
+      security:
+        podSecurityPolicy:
+          enabled: false
+        networkPolicy:
+          enabled: true
+          ingress:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      name: ingress
+              ports:
+                - protocol: TCP
+                  port: 80
+          egress:
+            - to: []
+              ports:
+                - protocol: TCP
+                  port: 53
+                - protocol: UDP
+                  port: 53
+                - protocol: TCP
+                  port: 443
+
+- name: Copy sample app chart to target node
+  copy:
+    src: charts/sample-app/
+    dest: /tmp/sample-app-chart/
+
+- name: Run Helm upgrade for sample application
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    microk8s status --wait-ready
+    microk8s helm upgrade --install {{ sample_app_name }} /tmp/sample-app-chart \
+      --namespace {{ sample_app_namespace }} \
+      --values /tmp/sample-app-helm-values.yaml \
+      --timeout=15m
+  register: sample_app_helm_deploy
+  retries: 5
+  delay: 30
+  until: sample_app_helm_deploy.rc == 0
+
+- name: Wait for sample application pods to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name={{ sample_app_name }} -n {{ sample_app_namespace }} --timeout=600s
+  changed_when: false
+  retries: 3
+  delay: 20
+  until: sample_app_pods_ready.rc == 0
+  register: sample_app_pods_ready
+
+- name: Create ServiceMonitor for sample app
+  copy:
+    dest: /tmp/sample-app-servicemonitor.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: ServiceMonitor
+      metadata:
+        name: {{ sample_app_name }}
+        namespace: {{ prometheus_namespace }}
+        labels:
+          app: {{ sample_app_name }}
+          release: {{ prometheus_helm_release }}
+      spec:
+        selector:
+          matchLabels:
+            app.kubernetes.io/name: {{ sample_app_name }}
+        namespaceSelector:
+          matchNames:
+            - {{ sample_app_namespace }}
+        endpoints:
+        - port: http
+          interval: 30s
+          path: /metrics
+          honorLabels: true
+
+- name: Apply sample app ServiceMonitor
+  shell: microk8s kubectl apply --validate=false -f /tmp/sample-app-servicemonitor.yaml
+  register: sample_app_servicemonitor_apply
+  retries: 6
+  delay: 20
+  until: sample_app_servicemonitor_apply.rc == 0
+  failed_when: false
+
+- name: Create sample app alerting rules
+  copy:
+    dest: /tmp/sample-app-alerting.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: {{ sample_app_name }}-alerts
+        namespace: {{ prometheus_namespace }}
+        labels:
+          app: {{ sample_app_name }}
+          release: {{ prometheus_helm_release }}
+      spec:
+        groups:
+        - name: {{ sample_app_name }}.rules
+          rules:
+          - alert: SampleAppDown
+            expr: up{job="{{ sample_app_name }}"} == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "{{ sample_app_name }} is down"
+              description: "{{ sample_app_name }} instance {{ '{{ $labels.instance }}' }} is down"
+          
+          - alert: SampleAppHighCPU
+            expr: rate(container_cpu_usage_seconds_total{pod=~"{{ sample_app_name }}-.*"}[5m]) * 100 > 80
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ sample_app_name }} high CPU usage"
+              description: "{{ sample_app_name }} CPU usage is {{ '{{ $value }}' }}%"
+          
+          - alert: SampleAppHighMemory
+            expr: container_memory_usage_bytes{pod=~"{{ sample_app_name }}-.*"} / container_spec_memory_limit_bytes * 100 > 80
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ sample_app_name }} high memory usage"
+              description: "{{ sample_app_name }} memory usage is {{ '{{ $value }}' }}%"
+          
+          - alert: SampleAppHighLatency
+            expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{job="{{ sample_app_name }}"}[5m])) > 1
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ sample_app_name }} high latency"
+              description: "{{ sample_app_name }} 95th percentile latency is {{ '{{ $value }}' }}s"
+
+- name: Apply sample app alerting rules
+  shell: microk8s kubectl apply --validate=false -f /tmp/sample-app-alerting.yaml
+  register: sample_app_alerting_apply
+  retries: 6
+  delay: 20
+  until: sample_app_alerting_apply.rc == 0
+  failed_when: false
+
+- name: Create sample app Grafana dashboard
+  copy:
+    dest: /tmp/sample-app-dashboard.json
+    content: |
+      {
+        "dashboard": {
+          "id": null,
+          "title": "{{ sample_app_name | title }} Application",
+          "tags": ["{{ sample_app_name }}", "application", "kubernetes"],
+          "timezone": "browser",
+          "panels": [
+            {
+              "title": "Request Rate",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "rate(http_requests_total{job=\"{{ sample_app_name }}\"}[5m])",
+                  "legendFormat": "{{ '{{method}} {{status}}' }}"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Requests/sec"
+                }
+              ]
+            },
+            {
+              "title": "Response Time",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "histogram_quantile(0.50, rate(http_request_duration_seconds_bucket{job=\"{{ sample_app_name }}\"}[5m]))",
+                  "legendFormat": "50th percentile"
+                },
+                {
+                  "expr": "histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{job=\"{{ sample_app_name }}\"}[5m]))",
+                  "legendFormat": "95th percentile"
+                },
+                {
+                  "expr": "histogram_quantile(0.99, rate(http_request_duration_seconds_bucket{job=\"{{ sample_app_name }}\"}[5m]))",
+                  "legendFormat": "99th percentile"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Seconds"
+                }
+              ]
+            },
+            {
+              "title": "Error Rate",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "rate(http_requests_total{job=\"{{ sample_app_name }}\",status=~\"5..\"}[5m]) / rate(http_requests_total{job=\"{{ sample_app_name }}\"}[5m]) * 100",
+                  "legendFormat": "5xx Error Rate"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Percentage",
+                  "max": 100,
+                  "min": 0
+                }
+              ]
+            },
+            {
+              "title": "Pod Status",
+              "type": "stat",
+              "targets": [
+                {
+                  "expr": "up{job=\"{{ sample_app_name }}\"}",
+                  "legendFormat": "Pod Status"
+                }
+              ]
+            }
+          ]
+        }
+      }
+
+- name: Create ConfigMap for sample app dashboard
+  shell: |
+    microk8s kubectl create configmap {{ sample_app_name }}-dashboard \
+      --from-file=/tmp/sample-app-dashboard.json \
+      --namespace {{ prometheus_namespace }} \
+      --dry-run=client -o yaml | microk8s kubectl apply --validate=false -f -
+  register: sample_app_dashboard_cm_apply
+  retries: 5
+  delay: 15
+  until: sample_app_dashboard_cm_apply.rc == 0
+  failed_when: false
+
+- name: Wait for sample app pods to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name={{ sample_app_name }} -n {{ sample_app_namespace }} --timeout=300s
+  changed_when: false
+
+- name: Verify Helm deployment
+  shell: microk8s helm list -n {{ sample_app_namespace }}
+  register: helm_deployment
+
+- name: Display Helm deployment status
+  debug:
+    var: helm_deployment.stdout
+
+- name: Verify sample app deployment
+  shell: microk8s kubectl get all,ingress -n {{ sample_app_namespace }}
+  register: sample_app_status
+
+- name: Display sample app status
+  debug:
+    var: sample_app_status.stdout
+
+- name: Create test script for Helm deployment
+  copy:
+    dest: /tmp/test-helm-app.sh
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      echo "Testing Helm-deployed sample application..."
+      
+      # Test service connectivity
+      echo "Testing service connectivity..."
+      microk8s kubectl run test-pod --image=curlimages/curl --rm -i --restart=Never -- \
+        curl -f http://{{ sample_app_name }}-service.{{ sample_app_namespace }}.svc.cluster.local
+      
+      # Test ingress connectivity
+      echo "Testing ingress connectivity..."
+      curl -f -k https://{{ sample_app_name }}.{{ domain_name }}/health || echo "Ingress test failed - DNS may not be configured yet"
+      
+      # Test Helm release
+      echo "Testing Helm release..."
+      microk8s helm status {{ sample_app_name }} -n {{ sample_app_namespace }}
+      
+      echo "Helm application test completed."

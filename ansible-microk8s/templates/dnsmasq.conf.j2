@@ -1,0 +1,36 @@
+# Configuration file for dnsmasq for MicroK8s cluster
+
+# Listen on local interfaces only
+listen-address=127.0.0.1
+listen-address={{ load_balancer_ip }}
+
+# Domain configuration
+domain={{ domain_name }}
+server=8.8.8.8
+server=8.8.4.4
+
+# Local DNS records for MicroK8s services
+address=/kubernetes.default.svc.cluster.local/10.152.183.1
+address=/kubernetes.default/10.152.183.1
+
+# Wildcard DNS for the domain
+address=/{{ domain_name }}/{{ load_balancer_ip }}
+address=/{{ domain_name }}/{{ load_balancer_ip }}
+
+# Cache settings
+cache-size=1000
+neg-ttl=3600
+
+# Log settings
+log-queries
+log-facility=/var/log/dnsmasq.log
+
+# Security settings
+bind-interfaces
+no-hosts
+addn-hosts=/etc/dnsmasq.d/hosts.conf
+
+# Additional configuration for MicroK8s
+expand-hosts
+domain-needed
+bogus-priv

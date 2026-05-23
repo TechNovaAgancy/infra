@@ -1,0 +1,99 @@
+---
+# Local DNS (dnsmasq) for cluster domains. External traffic uses MetalLB + ingress (see metallb.yml).
+- name: Install DNS utilities
+  apt:
+    name:
+      - dnsmasq
+      - bind9utils
+    state: present
+
+- name: Ensure dnsmasq drop-in directory exists
+  file:
+    path: /etc/dnsmasq.d
+    state: directory
+    mode: '0755'
+
+- name: Ensure dnsmasq additional hosts file exists
+  copy:
+    dest: /etc/dnsmasq.d/hosts.conf
+    content: ""
+    force: false
+    mode: '0644'
+
+# Free port 53 on loopback (systemd-resolved stub) before dnsmasq binds
+- name: Ensure Resolve section in systemd-resolved config
+  lineinfile:
+    path: /etc/systemd/resolved.conf
+    line: "[Resolve]"
+    create: yes
+
+- name: Disable systemd-resolved stub listener
+  lineinfile:
+    path: /etc/systemd/resolved.conf
+    regexp: '^#?DNSStubListener='
+    line: "DNSStubListener=no"
+
+- name: Point systemd-resolved at dnsmasq
+  lineinfile:
+    path: /etc/systemd/resolved.conf
+    regexp: '^#?DNS='
+    line: "DNS=127.0.0.1"
+  notify: restart systemd-resolved
+
+- name: Flush handlers so systemd-resolved releases port 53
+  meta: flush_handlers
+
+- name: Configure dnsmasq for local DNS resolution
+  template:
+    src: ../templates/dnsmasq.conf.j2
+    dest: /etc/dnsmasq.conf
+    backup: yes
+  notify: restart dnsmasq
+
+- name: Apply dnsmasq configuration before start
+  meta: flush_handlers
+
+- name: Create local DNS records
+  lineinfile:
+    path: /etc/hosts
+    line: "{{ load_balancer_ip }} api.{{ domain_name }} k8s.{{ domain_name }}"
+    state: present
+
+- name: Enable and start dnsmasq
+  service:
+    name: dnsmasq
+    state: started
+    enabled: yes
+
+- name: Configure DNS wildcard for cluster domain
+  copy:
+    dest: /etc/dnsmasq.d/wildcard.conf
+    content: |
+      address=/{{ domain_name }}/{{ load_balancer_ip }}
+    mode: '0644'
+  notify: restart dnsmasq
+
+- name: Apply dnsmasq wildcard configuration
+  meta: flush_handlers
+
+- name: Create MetalLB / ingress health check script
+  copy:
+    dest: /usr/local/bin/lb-health-check.sh
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      IP="{{ load_balancer_ip }}"
+      if microk8s kubectl get svc -n ingress ingress-nginx-controller -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null | grep -q "$IP"; then
+          echo "Ingress LoadBalancer IP is assigned: $IP"
+          exit 0
+      fi
+      echo "Ingress LoadBalancer IP not ready (expected $IP)"
+      exit 1
+
+- name: Create cron job for load balancer health checks
+  cron:
+    name: "Ingress LoadBalancer Health Check"
+    job: "/usr/local/bin/lb-health-check.sh"
+    minute: "*/5"
+    user: root

@@ -1,0 +1,557 @@
+---
+- name: Create log aggregation namespace
+  shell: microk8s kubectl create namespace logging --dry-run=client -o yaml | microk8s kubectl apply -f -
+
+- name: Add Elastic Helm repository
+  shell: |
+    microk8s helm repo add elastic https://helm.elastic.co
+    microk8s helm repo update
+
+- name: Create Elasticsearch values
+  copy:
+    dest: /tmp/elasticsearch-values.yaml
+    content: |
+      clusterName: microk8s-logs
+      nodeGroup: master
+      replicas: {{ [groups['microk8s_nodes'] | length, 1] | max }}
+      minimumMasterNodes: {{ [groups['microk8s_nodes'] | length, 1] | max }}
+      roles:
+        - master
+        - data
+        - ingest
+      image: docker.elastic.co/elasticsearch/elasticsearch
+      imageTag: "8.5.1"
+      volumeClaimTemplate:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+      resources:
+        requests:
+          cpu: 500m
+          memory: 2Gi
+        limits:
+          cpu: 2000m
+          memory: 4Gi
+      persistence:
+        enabled: true
+      sysctlVmMaxMapCount: 262144
+
+# Service name is {{ clusterName }}-{{ nodeGroup }} → microk8s-logs-master (not elasticsearch-master)
+- name: Install Elasticsearch
+  shell: |
+    microk8s helm upgrade --install elasticsearch elastic/elasticsearch \
+      --namespace logging \
+      --version 8.5.1 \
+      --values /tmp/elasticsearch-values.yaml \
+      --wait --timeout=25m
+
+- name: Create Kibana values
+  copy:
+    dest: /tmp/kibana-values.yaml
+    content: |
+      replicas: {{ [groups['microk8s_nodes'] | length, 1] | max }}
+      image: docker.elastic.co/kibana/kibana
+      imageTag: "8.5.1"
+      elasticsearchHosts: https://microk8s-logs-master.logging.svc:9200
+      elasticsearchCertificateSecret: microk8s-logs-master-certs
+      elasticsearchCredentialSecret: microk8s-logs-master-credentials
+      # Supply the encryption key directly so the pre-install hook (which tries to
+      # fetch an ES enrollment token) is never needed and can be skipped via --no-hooks.
+      kibanaConfig:
+        kibana.yml: |
+          xpack.encryptedSavedObjects.encryptionKey: "a7f3d9c2e1b4a8f5d0c3e6b9a2f7d4c1"
+          xpack.reporting.encryptionKey: "b1c4e7a0f3d6b9c2e5a8f1d4c7e0b3a6"
+          xpack.security.encryptionKey: "c2d5f8b1e4a7c0f3d6b9e2a5f8c1d4e7"
+      resources:
+        requests:
+          cpu: 500m
+          memory: 1Gi
+        limits:
+          cpu: 1000m
+          memory: 2Gi
+      ingress:
+        enabled: true
+        className: {{ ingress_class }}
+        annotations:
+          cert-manager.io/cluster-issuer: {{ cert_manager_cluster_issuer }}
+          nginx.ingress.kubernetes.io/rewrite-target: /
+        hosts:
+          - host: kibana.{{ domain_name }}
+            paths:
+              - path: /
+        tls:
+          - secretName: kibana-tls
+            hosts:
+              - kibana.{{ domain_name }}
+
+- name: Wait for Elasticsearch to be ready before installing Kibana
+  shell: |
+    microk8s kubectl wait --for=condition=ready pod \
+      -l app=microk8s-logs-master \
+      -n logging \
+      --timeout=600s
+  register: es_ready
+  retries: 3
+  delay: 30
+  until: es_ready.rc == 0
+
+- name: Install Kibana
+  shell: |
+    set -eu
+    # Clean up any orphaned hook resources from previous failed runs.
+    microk8s kubectl delete job            pre-install-kibana-kibana   -n logging --ignore-not-found=true
+    microk8s kubectl delete configmap      kibana-kibana-helm-scripts  -n logging --ignore-not-found=true
+    microk8s kubectl delete serviceaccount pre-install-kibana-kibana   -n logging --ignore-not-found=true
+    microk8s kubectl delete role           pre-install-kibana-kibana   -n logging --ignore-not-found=true
+    microk8s kubectl delete rolebinding    pre-install-kibana-kibana   -n logging --ignore-not-found=true
+
+    # Keep hooks enabled so the chart can generate kibana-kibana-es-token.
+    run_kibana_upgrade() {
+      microk8s helm upgrade --install kibana elastic/kibana \
+        --namespace logging \
+        --version 8.5.1 \
+        --values /tmp/kibana-values.yaml \
+        --wait --timeout=25m
+    }
+
+    set +e
+    upgrade_output="$(run_kibana_upgrade 2>&1)"
+    upgrade_rc=$?
+    set -e
+
+    if [ "$upgrade_rc" -ne 0 ]; then
+      if echo "$upgrade_output" | grep -q "another operation (install/upgrade/rollback) is in progress"; then
+        echo "Detected stale Helm lock for release kibana. Cleaning pending revisions and retrying once."
+        microk8s kubectl delete secret -n logging -l owner=helm,name=kibana,status=pending-install --ignore-not-found=true
+        microk8s kubectl delete secret -n logging -l owner=helm,name=kibana,status=pending-upgrade --ignore-not-found=true
+        microk8s kubectl delete secret -n logging -l owner=helm,name=kibana,status=pending-rollback --ignore-not-found=true
+        run_kibana_upgrade
+      else
+        echo "$upgrade_output"
+        exit "$upgrade_rc"
+      fi
+    fi
+
+- name: Create Fluent Bit values
+  copy:
+    dest: /tmp/fluent-bit-values.yaml
+    content: |
+      global:
+        imageRegistry: docker.io
+        imageTag: "2.2.2"
+      
+      serviceAccount:
+        create: true
+        name: fluent-bit
+        annotations:
+          prometheus.io/scrape: "true"
+          prometheus.io/port: "2020"
+          prometheus.io/path: "/api/v1/metrics/prometheus"
+      
+      rbac:
+        create: true
+        
+      config:
+        service: |
+          [SERVICE]
+              Flush         5
+              Log_Level     info
+              Daemon        off
+              Parsers_File  parsers.conf
+              HTTP_Server   On
+              HTTP_Listen   0.0.0.0
+              HTTP_Port     2020
+              Health_Check  On
+        
+        inputs: |
+          [INPUT]
+              Name              tail
+              Path              /var/log/containers/*.log
+              Parser            docker
+              Tag               kube.*
+              Refresh_Interval  5
+              Mem_Buf_Limit     50MB
+              Skip_Long_Lines    On
+              DB                /var/log/flb_kube.db
+              Rotate_Wait        30
+          
+          [INPUT]
+              Name              systemd
+              Tag               host.*
+              Systemd_Filter     _SYSTEMD_UNIT=kubelet.service
+              Systemd_Filter     _SYSTEMD_UNIT=docker.service
+              Path              /var/log/journal
+              Read_From_Tail     On
+          
+          [INPUT]
+              Name              tail
+              Path              /var/log/nginx/access.log
+              Parser            nginx
+              Tag               nginx.access
+              Refresh_Interval  5
+              Mem_Buf_Limit     50MB
+              Skip_Long_Lines    On
+          
+          [INPUT]
+              Name              tail
+              Path              /var/log/nginx/error.log
+              Parser            nginx
+              Tag               nginx.error
+              Refresh_Interval  5
+              Mem_Buf_Limit     50MB
+              Skip_Long_Lines    On
+        
+        filters: |
+          [FILTER]
+              Name                kubernetes
+              Match               kube.*
+              Merge_Log           On
+              Keep_Log            Off
+              K8S-Logging.Parser  On
+              K8S-Logging.Exclude On
+              Labels              On
+              Annotations         On
+          
+          [FILTER]
+              Name                modify
+              Match               kube.*
+              Add                 cluster_name {{ cluster_name }}
+              Add                 environment production
+          
+          [FILTER]
+              Name                nest
+              Match               kube.*
+              Operation           lift
+              Nested_under        kubernetes
+              Add_prefix          kubernetes.
+          
+          [FILTER]
+              Name                modify
+              Match               kube.*
+              Rename              kubernetes.namespace_name namespace
+              Rename              kubernetes.pod_name       pod
+              Rename              kubernetes.container_name container
+              Rename              kubernetes.labels.app     app
+              Rename              kubernetes.labels.version  version
+          
+          [FILTER]
+              Name                nest
+              Match               kube.*
+              Operation           nest
+              Wildcard            kubernetes.*
+              Remove_prefix       kubernetes.
+          
+          [FILTER]
+              Name                grep
+              Match               nginx.*
+              Exclude             log ^$
+          
+          [FILTER]
+              Name                modify
+              Match               nginx.*
+              Add                 log_type nginx
+              Add                 cluster_name {{ cluster_name }}
+              Add                 environment production
+        
+        outputs: |
+          [OUTPUT]
+              Name                es
+              Match               kube.*
+              Host                microk8s-logs-master.logging.svc.cluster.local
+              Port                9200
+              Index               kubernetes-logs
+              Type                _doc
+              Logstash_Format      On
+              Logstash_Prefix      kubernetes
+              Logstash_DateFormat  %Y.%m.%d
+              Include_Tag_Key      On
+              Tag_Key             log_tag
+              Suppress_Type_Name    On
+              Retry_Limit         5
+              HTTP_User           elastic
+              HTTP_Passwd         changeme
+              tls                 On
+              tls.verify          Off
+          
+          [OUTPUT]
+              Name                es
+              Match               nginx.*
+              Host                microk8s-logs-master.logging.svc.cluster.local
+              Port                9200
+              Index               nginx-logs
+              Type                _doc
+              Logstash_Format      On
+              Logstash_Prefix      nginx
+              Logstash_DateFormat  %Y.%m.%d
+              Include_Tag_Key      On
+              Tag_Key             log_tag
+              Suppress_Type_Name    On
+              Retry_Limit         5
+              HTTP_User           elastic
+              HTTP_Passwd         changeme
+              tls                 On
+              tls.verify          Off
+          
+          [OUTPUT]
+              Name                es
+              Match               host.*
+              Host                microk8s-logs-master.logging.svc.cluster.local
+              Port                9200
+              Index               host-logs
+              Type                _doc
+              Logstash_Format      On
+              Logstash_Prefix      host
+              Logstash_DateFormat  %Y.%m.%d
+              Include_Tag_Key      On
+              Tag_Key             log_tag
+              Suppress_Type_Name    On
+              Retry_Limit         5
+              HTTP_User           elastic
+              HTTP_Passwd         changeme
+              tls                 On
+              tls.verify          Off
+        
+        parsers: |
+          [PARSER]
+              Name   docker
+              Format json
+              Time_Key time
+              Time_Format %Y-%m-%dT%H:%M:%S.%L
+              Time_Keep   On
+          
+          [PARSER]
+              Name        nginx
+              Format      regex
+              Regex       ^(?<remote>[^ ]*) (?<host>[^ ]*) (?<user>[^ ]*) \[(?<time>[^\]]*)\] "(?<method>\S+)(?: +(?<path>[^\"]*?)(?: +\S*)?)?" (?<code>[^ ]*) (?<size>[^ ]*)(?: "(?<referer>[^\"]*)" "(?<agent>[^\"]*)")?$
+              Time_Key    time
+              Time_Format %d/%b/%Y:%H:%M:%S %z
+          
+          [PARSER]
+              Name        nginx_error
+              Format      regex
+              Regex       ^(?<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[(?<log_level>\w+)\] (?<pid>\d+)#(?<tid>\d+): (?<message>.*)$
+              Time_Key    time
+              Time_Format %Y/%m/%d %H:%M:%S
+      
+      daemonSet:
+        enabled: true
+        tolerations:
+        - key: "node-role.kubernetes.io/master"
+          operator: "Exists"
+          effect: "NoSchedule"
+        nodeSelector:
+          environment: production
+      
+      resources:
+        limits:
+          cpu: 500m
+          memory: 500Mi
+        requests:
+          cpu: 100m
+          memory: 100Mi
+      
+      volumes:
+        - name: varlog
+          hostPath:
+            path: /var/log
+        - name: varlibdockercontainers
+          hostPath:
+            path: /var/lib/docker/containers
+        - name: etcmachineid
+          hostPath:
+            path: /etc/machine-id
+            type: File
+      
+      volumeMounts:
+        - name: varlog
+          mountPath: /var/log
+        - name: varlibdockercontainers
+          mountPath: /var/lib/docker/containers
+          readOnly: true
+        - name: etcmachineid
+          mountPath: /etc/machine-id
+          readOnly: true
+      
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "2020"
+        prometheus.io/path: "/api/v1/metrics/prometheus"
+
+- name: Install Fluent Bit
+  shell: |
+    microk8s helm upgrade --install fluent-bit fluent/fluent-bit \
+      --namespace logging \
+      --values /tmp/fluent-bit-values.yaml \
+      --wait --timeout=10m
+
+- name: Create Log Aggregation ServiceMonitor
+  copy:
+    dest: /tmp/fluent-bit-servicemonitor.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: ServiceMonitor
+      metadata:
+        name: fluent-bit
+        namespace: {{ prometheus_namespace }}
+        labels:
+          app: fluent-bit
+      spec:
+        selector:
+          matchLabels:
+            app.kubernetes.io/name: fluent-bit
+        namespaceSelector:
+          matchNames:
+            - logging
+        endpoints:
+        - port: http-metrics
+          interval: 30s
+          path: /api/v1/metrics/prometheus
+
+- name: Apply Log Aggregation ServiceMonitor
+  shell: microk8s kubectl apply -f /tmp/fluent-bit-servicemonitor.yaml
+
+- name: Create Log Aggregation Dashboard
+  copy:
+    dest: /tmp/log-aggregation-dashboard.json
+    content: |
+      {
+        "dashboard": {
+          "id": null,
+          "title": "Log Aggregation",
+          "tags": ["logs", "fluent-bit", "elasticsearch"],
+          "timezone": "browser",
+          "panels": [
+            {
+              "title": "Logs Ingestion Rate",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "rate(fluentbit_output_proc_bytes_total{output_name=\"es\"}[5m])",
+                  "legendFormat": "Bytes/sec"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Bytes/sec"
+                }
+              ]
+            },
+            {
+              "title": "Fluent Bit Output Errors",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "rate(fluentbit_output_errors_total[5m])",
+                  "legendFormat": "Errors/sec"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Errors/sec"
+                }
+              ]
+            },
+            {
+              "title": "Elasticsearch Cluster Health",
+              "type": "singlestat",
+              "targets": [
+                {
+                  "expr": "elasticsearch_cluster_health_status",
+                  "legendFormat": "Cluster Status"
+                }
+              ]
+            },
+            {
+              "title": "Elasticsearch Documents",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "elasticsearch_indices_docs_count",
+                  "legendFormat": "Total Documents"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Documents"
+                }
+              ]
+            }
+          ]
+        }
+      }
+
+- name: Create ConfigMap for Log Dashboard
+  shell: |
+    microk8s kubectl create configmap log-aggregation-dashboard \
+      --from-file=/tmp/log-aggregation-dashboard.json \
+      --namespace {{ prometheus_namespace }} \
+      --dry-run=client -o yaml | microk8s kubectl apply -f -
+
+- name: Create Log Aggregation Alerting Rules
+  copy:
+    dest: /tmp/log-aggregation-alerting.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: log-aggregation-alerts
+        namespace: {{ prometheus_namespace }}
+        labels:
+          app: log-aggregation
+      spec:
+        groups:
+        - name: log-aggregation.rules
+          rules:
+          - alert: FluentBitDown
+            expr: up{job="fluent-bit"} == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Fluent Bit is down"
+              description: "Fluent Bit instance {{ '{{ $labels.instance }}' }} is down"
+          
+          - alert: FluentBitHighErrorRate
+            expr: rate(fluentbit_output_errors_total[5m]) > 10
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Fluent Bit high error rate"
+              description: "Fluent Bit error rate is {{ '{{ $value }}' }} errors/sec"
+          
+          - alert: ElasticsearchClusterRed
+            expr: elasticsearch_cluster_health_status{color="red"} == 1
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Elasticsearch cluster is red"
+              description: "Elasticsearch cluster health status is red"
+          
+          - alert: ElasticsearchClusterYellow
+            expr: elasticsearch_cluster_health_status{color="yellow"} == 1
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Elasticsearch cluster is yellow"
+              description: "Elasticsearch cluster health status is yellow"
+
+- name: Apply Log Aggregation Alerting Rules
+  shell: microk8s kubectl apply -f /tmp/log-aggregation-alerting.yaml
+
+- name: Wait for log aggregation components to be ready
+  shell: |
+    microk8s kubectl wait --for=condition=ready pod -l app=microk8s-logs-master -n logging --timeout=300s
+    microk8s kubectl wait --for=condition=ready pod -l app=kibana -n logging --timeout=300s
+    microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=fluent-bit -n logging --timeout=300s
+
+- name: Verify log aggregation status
+  shell: microk8s kubectl get pods,svc -n logging
+  register: log_aggregation_status
+
+- name: Display log aggregation status
+  debug:
+    var: log_aggregation_status.stdout

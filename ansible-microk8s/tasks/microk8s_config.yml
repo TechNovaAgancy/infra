@@ -1,0 +1,76 @@
+---
+- name: Configure MicroK8s for production
+  shell: |
+    # Set higher limits for production
+    microk8s config > /tmp/microk8s-config.yaml
+    # Configure cluster CIDR if needed
+    # This will be expanded based on specific requirements
+
+- name: Enable high availability (if multiple nodes)
+  shell: |
+    # This will be implemented when we have multiple nodes
+    # microk8s add-node
+  when: groups['microk8s_nodes'] | length > 1
+  ignore_errors: yes
+
+- name: Configure firewall rules
+  ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop:
+    - "80"
+    - "443"
+    - "16443"  # MicroK8s API server (kubectl; no host NGINX :6443 proxy)
+    - "10250"   # kubelet
+    - "30000:32767"  # NodePort range
+
+- name: Create production namespace
+  shell: microk8s kubectl create namespace production --dry-run=client -o yaml | microk8s kubectl apply -f -
+
+- name: Create monitoring namespace
+  shell: microk8s kubectl create namespace {{ prometheus_namespace }} --dry-run=client -o yaml | microk8s kubectl apply -f -
+
+- name: Label nodes for production workload
+  shell: |
+    microk8s kubectl label nodes --all node-role.kubernetes.io/worker=worker --overwrite
+    microk8s kubectl label nodes --all environment=production --overwrite
+
+- name: Set up resource quotas for production namespace
+  copy:
+    dest: /tmp/production-quota.yaml
+    content: |
+      apiVersion: v1
+      kind: ResourceQuota
+      metadata:
+        name: production-quota
+        namespace: production
+      spec:
+        hard:
+          requests.cpu: "4"
+          requests.memory: 8Gi
+          limits.cpu: "8"
+          limits.memory: 16Gi
+          persistentvolumeclaims: "10"
+          pods: "20"
+
+- name: Apply resource quotas
+  shell: microk8s kubectl apply -f /tmp/production-quota.yaml
+
+- name: Create network policies
+  copy:
+    dest: /tmp/network-policy.yaml
+    content: |
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: deny-all-ingress
+        namespace: production
+      spec:
+        podSelector: {}
+        policyTypes:
+        - Ingress
+        ingress: []
+
+- name: Apply network policies
+  shell: microk8s kubectl apply -f /tmp/network-policy.yaml

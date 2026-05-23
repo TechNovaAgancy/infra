@@ -1,0 +1,100 @@
+---
+# MetalLB via MicroK8s addon (replaces host NGINX). IP range: load_balancer_ip.
+- name: Wait for MicroK8s API before MetalLB install
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    for i in $(seq 1 36); do
+      if microk8s kubectl get nodes --request-timeout=15s --no-headers 2>/dev/null | grep -q Ready; then
+        exit 0
+      fi
+      sleep 10
+    done
+    microk8s status || true
+    exit 1
+  changed_when: false
+
+- name: Stop and disable host NGINX load balancer
+  service:
+    name: nginx
+    state: stopped
+    enabled: false
+  failed_when: false
+
+- name: Check if MetalLB addon is enabled
+  shell: microk8s status 2>/dev/null | grep -E '^\s+metallb\s' || true
+  register: metallb_addon_line
+  changed_when: false
+
+- name: Enable MetalLB via MicroK8s addon
+  shell: microk8s enable metallb:{{ load_balancer_ip }}-{{ load_balancer_ip }}
+  register: metallb_enable
+  when: metallb_addon_line.stdout | length == 0
+  async: 1800
+  poll: 30
+
+- name: Wait for MetalLB controller to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app=metallb,component=controller -n {{ metallb_namespace }} --timeout=300s
+  changed_when: false
+  retries: 8
+  delay: 25
+  until: metallb_controller_wait.rc == 0
+  register: metallb_controller_wait
+
+- name: Wait for MetalLB speaker to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app=metallb,component=speaker -n {{ metallb_namespace }} --timeout=300s
+  changed_when: false
+  retries: 8
+  delay: 25
+  until: metallb_speaker_wait.rc == 0
+  register: metallb_speaker_wait
+
+- name: Ensure MetalLB IPAddressPool exists (Helm/manifest installs)
+  copy:
+    dest: /tmp/metallb-pool.yaml
+    content: |
+      apiVersion: metallb.io/v1beta1
+      kind: IPAddressPool
+      metadata:
+        name: {{ metallb_pool_name }}
+        namespace: {{ metallb_namespace }}
+      spec:
+        addresses:
+          - {{ metallb_address_pool }}
+      ---
+      apiVersion: metallb.io/v1beta1
+      kind: L2Advertisement
+      metadata:
+        name: {{ metallb_l2_advertisement_name }}
+        namespace: {{ metallb_namespace }}
+      spec:
+        ipAddressPools:
+          - {{ metallb_pool_name }}
+
+- name: Wait for MetalLB CRDs to be established
+  shell: |
+    microk8s kubectl wait --for=condition=established crd/ipaddresspools.metallb.io --timeout=120s
+    microk8s kubectl wait --for=condition=established crd/l2advertisements.metallb.io --timeout=120s
+  changed_when: false
+  retries: 5
+  delay: 15
+  until: metallb_crd_wait.rc == 0
+  register: metallb_crd_wait
+
+- name: Apply MetalLB IPAddressPool and L2Advertisement
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    microk8s status --wait-ready
+    microk8s kubectl apply --validate=false -f /tmp/metallb-pool.yaml
+  register: metallb_pool_apply
+  retries: 8
+  delay: 20
+  until: metallb_pool_apply.rc == 0
+  changed_when: "'created' in metallb_pool_apply.stdout or 'configured' in metallb_pool_apply.stdout"
+
+- name: Confirm MetalLB is operational
+  shell: microk8s kubectl get pods -n {{ metallb_namespace }} --no-headers | grep -v Running && exit 1 || exit 0
+  changed_when: false
+  register: metallb_pods_ok
+  failed_when: metallb_pods_ok.rc != 0

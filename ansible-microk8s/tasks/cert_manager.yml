@@ -1,0 +1,234 @@
+---
+- name: Add cert-manager repository
+  shell: |
+    microk8s helm repo add jetstack https://charts.jetstack.io
+    microk8s helm repo update
+
+- name: Create cert-manager namespace
+  shell: microk8s kubectl create namespace {{ certmanager_namespace }} --dry-run=client -o yaml | microk8s kubectl apply -f -
+
+- name: Create cert-manager values
+  copy:
+    dest: /tmp/cert-manager-values.yaml
+    content: |
+      # CRDs usually already exist (MicroK8s cert-manager addon or prior install).
+      installCRDs: false
+      
+      replicaCount: {{ cert_manager_replicas }}
+      
+      resources:
+        limits:
+          cpu: 500m
+          memory: 512Mi
+        requests:
+          cpu: 100m
+          memory: 128Mi
+      
+      webhook:
+        replicaCount: {{ cert_manager_replicas }}
+        resources:
+          limits:
+            cpu: 500m
+            memory: 512Mi
+          requests:
+            cpu: 100m
+            memory: 128Mi
+      
+      cainjector:
+        replicaCount: {{ cert_manager_replicas }}
+        resources:
+          limits:
+            cpu: 500m
+            memory: 512Mi
+          requests:
+            cpu: 100m
+            memory: 128Mi
+      
+      startupapicheck:
+        resources:
+          limits:
+            cpu: 100m
+            memory: 128Mi
+          requests:
+            cpu: 10m
+            memory: 20Mi
+      
+      podDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+      
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app.kubernetes.io/name
+                  operator: In
+                  values:
+                  - cert-manager
+              topologyKey: kubernetes.io/hostname
+
+- name: Check if cert-manager is already deployed
+  shell: microk8s kubectl get deployment cert-manager -n {{ certmanager_namespace }} --ignore-not-found --no-headers
+  register: cert_manager_deployed
+  changed_when: false
+  failed_when: false
+
+- name: Clear stale Helm lock for cert-manager
+  shell: |
+    set -eu
+    NS={{ certmanager_namespace }}
+    REL=cert-manager
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-install" --ignore-not-found=true
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-upgrade" --ignore-not-found=true
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-rollback" --ignore-not-found=true
+  changed_when: false
+  failed_when: false
+
+- name: Install cert-manager via Helm
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    microk8s status --wait-ready
+    NS={{ certmanager_namespace }}
+    REL=cert-manager
+    run_cert_manager_helm() {
+      microk8s helm upgrade --install "$REL" jetstack/cert-manager \
+        --namespace "$NS" \
+        --values /tmp/cert-manager-values.yaml \
+        --wait --timeout=10m
+    }
+    if ! run_cert_manager_helm 2> /tmp/cert-manager-helm.err; then
+      if grep -q 'another operation (install/upgrade/rollback) is in progress' /tmp/cert-manager-helm.err; then
+        microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-install" --ignore-not-found=true
+        microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-upgrade" --ignore-not-found=true
+        microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-rollback" --ignore-not-found=true
+        sleep 10
+        run_cert_manager_helm
+      else
+        cat /tmp/cert-manager-helm.err >&2
+        exit 1
+      fi
+    fi
+  register: cert_manager_helm
+  retries: 2
+  delay: 30
+  until: cert_manager_helm.rc == 0
+  when: cert_manager_deployed.stdout | length == 0
+
+- name: Note cert-manager already present (MicroK8s addon or prior Helm)
+  debug:
+    msg: >-
+      cert-manager deployment already exists in {{ certmanager_namespace }};
+      skipping Helm install. ClusterIssuers will still be applied.
+  when: cert_manager_deployed.stdout | length > 0
+
+- name: Wait for cert-manager pods to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=cert-manager -n {{ certmanager_namespace }} --timeout=300s
+  retries: 3
+  delay: 20
+  until: cert_manager_pods_ready.rc == 0
+  register: cert_manager_pods_ready
+
+- name: Create Let's Encrypt ClusterIssuer for production
+  copy:
+    dest: /tmp/letsencrypt-prod-issuer.yaml
+    content: |
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: letsencrypt-prod
+      spec:
+        acme:
+          server: https://acme-v02.api.letsencrypt.org/directory
+          email: {{ cluster_issuer_email }}
+          privateKeySecretRef:
+            name: letsencrypt-prod-account-key
+          solvers:
+          - http01:
+              ingress:
+                class: {{ ingress_class }}
+
+- name: Create Let's Encrypt ClusterIssuer for staging
+  copy:
+    dest: /tmp/letsencrypt-staging-issuer.yaml
+    content: |
+      apiVersion: cert-manager.io/v1
+      kind: ClusterIssuer
+      metadata:
+        name: letsencrypt-staging
+      spec:
+        acme:
+          server: https://acme-staging-v02.api.letsencrypt.org/directory
+          email: {{ cluster_issuer_email }}
+          privateKeySecretRef:
+            name: letsencrypt-staging-account-key
+          solvers:
+          - http01:
+              ingress:
+                class: {{ ingress_class }}
+
+- name: Apply Let's Encrypt ClusterIssuers
+  shell: |
+    microk8s kubectl apply -f /tmp/letsencrypt-prod-issuer.yaml
+    microk8s kubectl apply -f /tmp/letsencrypt-staging-issuer.yaml
+
+# PrometheusRule for cert-manager is applied in observability.yml (after Prometheus Operator CRDs exist).
+
+# Wildcard certs require DNS-01; per-app certs use Ingress + cert-manager ingress-shim (HTTP-01).
+
+- name: Create certificate renewal cron job
+  copy:
+    dest: /tmp/cert-renewal-cron.yaml
+    content: |
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: certificate-renewal-check
+        namespace: {{ certmanager_namespace }}
+      spec:
+        schedule: "0 6 * * *"  # Daily at 6 AM
+        jobTemplate:
+          spec:
+            template:
+              spec:
+                containers:
+                - name: cert-check
+                  image: bitnami/kubectl:latest
+                  command:
+                  - /bin/sh
+                  - -c
+                  - |
+                    echo "Checking certificate renewals..."
+                    kubectl get certificates --all-namespaces
+                    echo "Checking expiring certificates..."
+                    kubectl get certificates --all-namespaces -o custom-columns=NAME:.metadata.name,NAMESPACE:.metadata.namespace,READY:.status.conditions[?(@.type=="Ready")].status,EXPIRY:.status.notAfter
+                restartPolicy: OnFailure
+
+- name: Apply certificate renewal cron job
+  shell: microk8s kubectl apply -f /tmp/cert-renewal-cron.yaml
+
+- name: Verify cert-manager installation
+  shell: microk8s kubectl get pods -n {{ certmanager_namespace }}
+  register: certmanager_pods
+
+- name: Display cert-manager status
+  debug:
+    var: certmanager_pods.stdout
+
+- name: Wait for active ClusterIssuer to become ready
+  shell: microk8s kubectl wait --for=condition=ready clusterissuer/{{ cert_manager_cluster_issuer }} --timeout=300s
+  register: cluster_issuers_ready
+  retries: 3
+  delay: 30
+  until: cluster_issuers_ready.rc == 0
+
+- name: Verify ClusterIssuers
+  shell: microk8s kubectl get clusterissuers
+  register: cluster_issuers
+
+- name: Display ClusterIssuers
+  debug:
+    var: cluster_issuers.stdout

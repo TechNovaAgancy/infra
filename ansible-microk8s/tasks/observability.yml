@@ -1,0 +1,465 @@
+---
+- name: Add Prometheus repository
+  shell: |
+    microk8s helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+    microk8s helm repo update
+
+- name: Create Prometheus values
+  copy:
+    dest: /tmp/prometheus-values.yaml
+    content: |
+      # kube-prometheus-stack values (not the standalone prometheus chart).
+      # Grafana is installed separately via grafana/grafana to avoid duplicate pods.
+      grafana:
+        enabled: false
+
+      alertmanager:
+        enabled: true
+        config:
+          global:
+            smtp_smarthost: 'localhost:587'
+            smtp_from: 'alerts@{{ domain_name }}'
+          route:
+            group_by: ['alertname']
+            group_wait: 10s
+            group_interval: 10s
+            repeat_interval: 1h
+            receiver: 'web.hook'
+          receivers:
+          - name: 'web.hook'
+            webhook_configs:
+            - url: 'http://127.0.0.1:5001/'
+        alertmanagerSpec:
+          storage:
+            volumeClaimTemplate:
+              spec:
+                storageClassName: microk8s-hostpath
+                accessModes: ["ReadWriteOnce"]
+                resources:
+                  requests:
+                    storage: 2Gi
+
+      prometheus:
+        enabled: true
+        prometheusSpec:
+          retention: "{{ prometheus_retention }}"
+          scrapeInterval: 15s
+          evaluationInterval: 15s
+          resources:
+            limits:
+              cpu: 1000m
+              memory: 2Gi
+            requests:
+              cpu: 750m
+              memory: 1Gi
+          storageSpec:
+            volumeClaimTemplate:
+              spec:
+                storageClassName: microk8s-hostpath
+                accessModes: ["ReadWriteOnce"]
+                resources:
+                  requests:
+                    storage: 8Gi
+        service:
+          type: NodePort
+          nodePort: 30090
+
+      # hostNetwork/hostPID often leaves node-exporter Pending on single-node MicroK8s.
+      prometheus-node-exporter:
+        hostNetwork: false
+        hostPID: false
+        resources:
+          limits:
+            cpu: 200m
+            memory: 180Mi
+          requests:
+            cpu: 100m
+            memory: 100Mi
+
+      kube-state-metrics:
+        enabled: true
+        resources:
+          limits:
+            cpu: 200m
+            memory: 200Mi
+          requests:
+            cpu: 100m
+            memory: 100Mi
+
+      prometheus-pushgateway:
+        enabled: false
+
+- name: Install Prometheus (Helm upgrade)
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    microk8s status --wait-ready
+    microk8s helm upgrade --install prometheus prometheus-community/kube-prometheus-stack \
+      --namespace {{ prometheus_namespace }} \
+      --create-namespace \
+      --values /tmp/prometheus-values.yaml \
+      --timeout=15m
+  register: prometheus_helm
+  retries: 3
+  delay: 30
+  until: prometheus_helm.rc == 0
+
+- name: Wait for Prometheus stack pods to become ready
+  shell: |
+    microk8s kubectl wait --for=condition=ready pod \
+      -l "app.kubernetes.io/instance=prometheus" \
+      -n {{ prometheus_namespace }} \
+      --timeout=900s
+  register: prometheus_pods_ready
+  retries: 2
+  delay: 60
+  until: prometheus_pods_ready.rc == 0
+
+- name: Install Loki for log aggregation
+  copy:
+    dest: /tmp/loki-values.yaml
+    content: |
+      loki:
+        enabled: true
+        persistence:
+          enabled: true
+          size: 10Gi
+          storageClassName: microk8s-hostpath
+        resources:
+          limits:
+            cpu: 500m
+            memory: 512Mi
+          requests:
+            cpu: 100m
+            memory: 256Mi
+
+      grafana:
+        enabled: false
+
+      promtail:
+        enabled: true
+        resources:
+          limits:
+            cpu: 200m
+            memory: 256Mi
+          requests:
+            cpu: 50m
+            memory: 128Mi
+
+- name: Install Loki stack
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    microk8s status --wait-ready
+    NS={{ prometheus_namespace }}
+    REL=loki
+
+    # Legacy installs from MicroK8s observability addon or old namespace.
+    microk8s helm uninstall loki -n observability --wait 2>/dev/null || true
+    microk8s kubectl delete clusterrole loki-promtail --ignore-not-found=true
+    microk8s kubectl delete clusterrolebinding loki-promtail --ignore-not-found=true
+
+    clear_loki_helm_lock() {
+      microk8s kubectl delete secret -n "$NS" -l 'owner=helm' --ignore-not-found=true
+    }
+
+    reinstall_loki() {
+      echo "Reinstalling Loki (removing release and StatefulSet PVCs for immutable field changes)..."
+      microk8s helm uninstall "$REL" -n "$NS" --wait 2>/dev/null || true
+      microk8s kubectl delete statefulset loki -n "$NS" --ignore-not-found=true --wait=true
+      microk8s kubectl delete pod loki-0 -n "$NS" --ignore-not-found=true --wait=true
+      microk8s kubectl delete pvc -n "$NS" -l app=loki --ignore-not-found=true --wait=true
+      microk8s kubectl delete pvc storage-loki-0 -n "$NS" --ignore-not-found=true --wait=true
+      microk8s kubectl delete pvc data-loki-0 -n "$NS" --ignore-not-found=true --wait=true
+      clear_loki_helm_lock
+      sleep 5
+    }
+
+    run_loki_helm() {
+      microk8s helm upgrade --install "$REL" grafana/loki-stack \
+        --namespace "$NS" \
+        --values /tmp/loki-values.yaml \
+        --timeout=15m
+    }
+
+    clear_loki_helm_lock
+    if ! run_loki_helm 2> /tmp/loki-helm.err; then
+      if grep -qE 'Forbidden: updates to statefulset spec|another operation \(install/upgrade/rollback\) is in progress' /tmp/loki-helm.err; then
+        reinstall_loki
+        run_loki_helm
+      else
+        cat /tmp/loki-helm.err >&2
+        exit 1
+      fi
+    fi
+  register: loki_helm
+
+- name: Wait for Loki pod to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod/loki-0 -n {{ prometheus_namespace }} --timeout=600s
+  register: loki_ready
+  retries: 3
+  delay: 30
+  until: loki_ready.rc == 0
+
+- name: Create Grafana values
+  copy:
+    dest: /tmp/grafana-values.yaml
+    content: |
+      adminUser: {{ grafana_admin_user }}
+      adminPassword: {{ grafana_admin_password }}
+
+      initChownData:
+        enabled: false
+
+      persistence:
+        enabled: true
+        size: 10Gi
+        storageClassName: microk8s-hostpath
+
+      service:
+        type: NodePort
+        nodePort: 30300
+
+      resources:
+        limits:
+          cpu: 500m
+          memory: 768Mi
+        requests:
+          cpu: 100m
+          memory: 256Mi
+
+      ingress:
+        enabled: true
+        ingressClassName: {{ ingress_class }}
+        annotations:
+          cert-manager.io/cluster-issuer: {{ cert_manager_cluster_issuer }}
+          nginx.ingress.kubernetes.io/enable-modsecurity: "false"
+          nginx.ingress.kubernetes.io/enable-owasp-modsecurity-crs: "false"
+          nginx.ingress.kubernetes.io/proxy-connect-timeout: "300"
+          nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+          nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+          nginx.ingress.kubernetes.io/proxy-body-size: "50m"
+        hosts:
+          - {{ grafana_host }}
+        tls:
+          - secretName: grafana-tls
+            hosts:
+              - {{ grafana_host }}
+
+      grafana.ini:
+        server:
+          root_url: "{{ grafana_url }}/"
+          domain: "{{ grafana_host }}"
+        security:
+          cookie_secure: true
+
+      # Avoid grafana.net dashboard downloads at install (common cause of Helm --wait timeout).
+      sidecar:
+        dashboards:
+          enabled: false
+        datasources:
+          enabled: false
+
+      datasources:
+        datasources.yaml:
+          apiVersion: 1
+          datasources:
+            - name: Prometheus
+              type: prometheus
+              url: http://{{ prometheus_k8s_service }}.{{ prometheus_namespace }}.svc.cluster.local:9090
+              access: proxy
+              isDefault: true
+            - name: Loki
+              type: loki
+              url: http://loki.{{ prometheus_namespace }}.svc.cluster.local:3100
+              access: proxy
+              isDefault: false
+
+- name: Clear stale Helm lock for Grafana
+  shell: |
+    NS={{ grafana_namespace }}
+    REL=grafana
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-install" --ignore-not-found=true
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-upgrade" --ignore-not-found=true
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-rollback" --ignore-not-found=true
+  changed_when: false
+  failed_when: false
+
+- name: Install Grafana
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    microk8s status --wait-ready
+    NS={{ grafana_namespace }}
+    REL=grafana
+
+    clear_grafana_helm_lock() {
+      microk8s kubectl delete secret -n "$NS" -l 'owner=helm' --ignore-not-found=true
+    }
+
+    reinstall_grafana() {
+      echo "Reinstalling Grafana (release + PVC for immutable storage changes)..."
+      microk8s helm uninstall "$REL" -n "$NS" --wait 2>/dev/null || true
+      microk8s kubectl delete deployment "$REL" -n "$NS" --ignore-not-found=true --wait=true
+      microk8s kubectl delete pvc "$REL" -n "$NS" --ignore-not-found=true --wait=true
+      microk8s kubectl delete pvc -n "$NS" -l app.kubernetes.io/name=grafana --ignore-not-found=true --wait=true
+      clear_grafana_helm_lock
+      sleep 5
+    }
+
+    run_grafana_helm() {
+      microk8s helm upgrade --install "$REL" grafana/grafana \
+        --namespace "$NS" \
+        --version {{ grafana_chart_version }} \
+        --values /tmp/grafana-values.yaml \
+        --timeout {{ grafana_helm_timeout }}
+    }
+
+    clear_grafana_helm_lock
+    if ! run_grafana_helm 2> /tmp/grafana-helm.err; then
+      if grep -qE 'another operation \(install/upgrade/rollback\) is in progress|Forbidden:.*(statefulset|PersistentVolumeClaim)|can not be less than previous value' /tmp/grafana-helm.err; then
+        reinstall_grafana
+        run_grafana_helm
+      else
+        cat /tmp/grafana-helm.err >&2
+        exit 1
+      fi
+    fi
+  register: grafana_helm
+
+- name: Wait for Grafana pod to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=grafana -n {{ grafana_namespace }} --timeout=900s
+  register: grafana_ready
+  retries: 3
+  delay: 45
+  until: grafana_ready.rc == 0
+
+- name: Create ServiceMonitor for Ingress Controller
+  copy:
+    dest: /tmp/ingress-servicemonitor.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: ServiceMonitor
+      metadata:
+        name: ingress-nginx-controller
+        namespace: {{ prometheus_namespace }}
+        labels:
+          app: ingress-nginx
+          release: {{ prometheus_helm_release }}
+      spec:
+        selector:
+          matchLabels:
+            app.kubernetes.io/name: ingress-nginx
+            app.kubernetes.io/component: controller
+        namespaceSelector:
+          matchNames:
+            - ingress
+        endpoints:
+        - port: metrics
+          interval: 30s
+          path: /metrics
+
+- name: Create cert-manager alerting rules
+  copy:
+    dest: /tmp/certificate-monitor.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: cert-manager-alerts
+        namespace: {{ prometheus_namespace }}
+        labels:
+          release: {{ prometheus_helm_release }}
+      spec:
+        groups:
+        - name: cert-manager
+          rules:
+          - alert: CertificateExpiringSoon
+            expr: cert_manager_certificate_expiration_timestamp_seconds - time() < 86400 * 7
+            for: 1h
+            labels:
+              severity: warning
+            annotations:
+              summary: "Certificate {{ '{{ $labels.name }}' }} is expiring soon"
+              description: "Certificate {{ '{{ $labels.name }}' }} in namespace {{ '{{ $labels.namespace }}' }} will expire in less than 7 days"
+          - alert: CertificateExpired
+            expr: cert_manager_certificate_expiration_timestamp_seconds - time() < 0
+            for: 0m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Certificate {{ '{{ $labels.name }}' }} has expired"
+              description: "Certificate {{ '{{ $labels.name }}' }} in namespace {{ '{{ $labels.namespace }}' }} has expired"
+
+- name: Create Kubernetes alerting rules
+  copy:
+    dest: /tmp/alert-rules.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: kubernetes-alerts
+        namespace: {{ prometheus_namespace }}
+        labels:
+          release: {{ prometheus_helm_release }}
+      spec:
+        groups:
+        - name: kubernetes.rules
+          rules:
+          - alert: KubernetesPodCrashLooping
+            expr: rate(kube_pod_container_status_restarts_total[15m]) > 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Pod {{ '{{ $labels.pod }}' }} is crash looping"
+              description: "Pod {{ '{{ $labels.pod }}' }} in namespace {{ '{{ $labels.namespace }}' }} is crash looping"
+          - alert: HighCPUUsage
+            expr: rate(container_cpu_usage_seconds_total[5m]) * 100 > 80
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "High CPU usage detected"
+              description: "Container {{ '{{ $labels.name }}' }} has CPU usage above 80%"
+          - alert: HighMemoryUsage
+            expr: container_memory_usage_bytes / container_spec_memory_limit_bytes * 100 > 80
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "High memory usage detected"
+              description: "Container {{ '{{ $labels.name }}' }} has memory usage above 80%"
+
+- name: Apply ServiceMonitor and PrometheusRule resources
+  shell: microk8s kubectl apply -f {{ item }}
+  loop:
+    - /tmp/ingress-servicemonitor.yaml
+    - /tmp/certificate-monitor.yaml
+    - /tmp/alert-rules.yaml
+  register: monitoring_cr_apply
+  retries: 3
+  delay: 15
+  until: monitoring_cr_apply is succeeded
+
+- name: Wait for Prometheus server pod to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=prometheus -n {{ prometheus_namespace }} --timeout=300s
+
+- name: Wait for node-exporter DaemonSet pods to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=prometheus-node-exporter -n {{ prometheus_namespace }} --timeout=300s
+
+- name: Apply deferred ingress monitoring resources (files created in ingress_observability.yml)
+  shell: microk8s kubectl apply -f {{ item }}
+  loop:
+    - /tmp/ingress-controller-servicemonitor.yaml
+    - /tmp/ingress-alerting.yaml
+  register: ingress_monitoring_apply
+  failed_when: false
+
+- name: Verify observability stack status
+  shell: microk8s kubectl get pods -n {{ prometheus_namespace }}
+  register: observability_pods
+
+- name: Display observability status
+  debug:
+    var: observability_pods.stdout

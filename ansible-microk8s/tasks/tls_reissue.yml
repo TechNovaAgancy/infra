@@ -1,0 +1,47 @@
+---
+# Reissue Ingress TLS certificates when switching issuer (e.g. staging → prod).
+- name: Annotate Ingress resources with active ClusterIssuer
+  shell: |
+    microk8s kubectl annotate ingress {{ item.name }} -n {{ item.ns }} \
+      cert-manager.io/cluster-issuer={{ cert_manager_cluster_issuer }} --overwrite
+  loop:
+    - { ns: "{{ sample_app_namespace }}", name: "{{ sample_app_name }}" }
+    - { ns: "{{ grafana_namespace }}", name: "grafana" }
+  changed_when: true
+
+- name: Remove existing Certificate and TLS secrets to force reissue
+  shell: |
+    microk8s kubectl delete certificate,secret {{ item.tls_secret }} -n {{ item.ns }} --ignore-not-found=true
+  loop:
+    - { ns: "{{ sample_app_namespace }}", tls_secret: "{{ sample_app_name }}-tls" }
+    - { ns: "{{ grafana_namespace }}", tls_secret: "grafana-tls" }
+  register: tls_delete
+  changed_when: "'deleted' in tls_delete.stdout"
+
+- name: Wait for certificates to become ready
+  shell: |
+    microk8s kubectl wait --for=condition=ready \
+      certificate/{{ sample_app_name }}-tls -n {{ sample_app_namespace }} --timeout=600s
+    microk8s kubectl wait --for=condition=ready \
+      certificate/grafana-tls -n {{ grafana_namespace }} --timeout=600s
+  register: tls_wait
+  retries: 5
+  delay: 30
+  until: tls_wait.rc == 0
+
+- name: Show issued certificate issuers
+  shell: |
+    for c in {{ sample_app_namespace }}/{{ sample_app_name }}-tls {{ grafana_namespace }}/grafana-tls; do
+      ns="${c%%/*}"
+      name="${c##*/}"
+      echo "=== $c ==="
+      microk8s kubectl get certificate "$name" -n "$ns" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} issuer={.spec.issuerRef.name}{"\n"}'
+      secret=$(microk8s kubectl get certificate "$name" -n "$ns" -o jsonpath='{.spec.secretName}')
+      microk8s kubectl get secret "$secret" -n "$ns" -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -issuer 2>/dev/null || true
+    done
+  register: cert_issuer_check
+  changed_when: false
+
+- name: Display certificate issuers
+  debug:
+    var: cert_issuer_check.stdout

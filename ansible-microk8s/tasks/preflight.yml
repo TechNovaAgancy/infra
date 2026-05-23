@@ -1,0 +1,26 @@
+---
+# Run before cluster changes; safe to re-run on full playbook.
+- name: Ensure MicroK8s is running
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    microk8s status --wait-ready
+  changed_when: false
+  retries: 5
+  delay: 15
+  until: preflight_microk8s_ready.rc == 0
+  register: preflight_microk8s_ready
+
+- name: Disable duplicate MicroK8s observability addon (conflicts with Helm stack)
+  shell: microk8s disable observability
+  register: disable_observability_addon
+  failed_when: false
+  changed_when: "'disabled' in (disable_observability_addon.stdout | default('') | lower)"
+
+- name: Remove stale observability namespace if addon left a partial install
+  shell: |
+    microk8s helm uninstall kube-prom-stack -n observability --wait 2>/dev/null || true
+    microk8s helm uninstall loki -n observability --wait 2>/dev/null || true
+    microk8s kubectl delete namespace observability --ignore-not-found=true --timeout=120s
+  failed_when: false
+  changed_when: false

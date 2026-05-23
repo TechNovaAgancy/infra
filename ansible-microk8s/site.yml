@@ -1,0 +1,52 @@
+---
+- name: Setup Production MicroK8s Cluster
+  hosts: microk8s_cluster
+  become: true
+  vars_files:
+    - group_vars/all.yml
+
+  handlers:
+    - import_tasks: handlers/main.yml
+
+  tasks:
+    - name: Include preflight checks
+      import_tasks: tasks/preflight.yml
+
+    - name: Include common setup tasks
+      include_tasks: tasks/common.yml
+    
+    # import_tasks so --start-at-task can target inner tasks (e.g. Export MicroK8s kubeconfig)
+    - name: Include MicroK8s installation tasks
+      import_tasks: tasks/microk8s_install.yml
+    
+    - name: Include MicroK8s configuration tasks
+      include_tasks: tasks/microk8s_config.yml
+    
+    - name: Include local DNS setup tasks
+      import_tasks: tasks/dns.yml
+
+    - name: Include MetalLB cluster load balancer setup
+      import_tasks: tasks/metallb.yml
+    
+    - name: Include enhanced ingress with observability setup tasks
+      import_tasks: tasks/ingress_observability.yml
+    
+    - name: Include cert-manager setup tasks
+      import_tasks: tasks/cert_manager.yml
+
+    - name: Reissue Ingress TLS certificates for active ClusterIssuer
+      import_tasks: tasks/tls_reissue.yml
+    
+    # Optional Elasticsearch/Kibana stack (heavy; Loki in observability.yml covers most logging needs)
+    - name: Include comprehensive log aggregation setup tasks
+      import_tasks: tasks/log_aggregation.yml
+      when: enable_log_aggregation | default(false) | bool
+    
+    - name: Include observability stack setup tasks
+      import_tasks: tasks/observability.yml
+    
+    - name: Deploy sample application using Helm
+      import_tasks: tasks/sample_app_helm.yml
+    
+    - name: Include validation tasks
+      import_tasks: tasks/validation.yml

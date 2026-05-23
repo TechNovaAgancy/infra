@@ -1,0 +1,16 @@
+apiVersion: v2
+name: sample-app
+description: A Helm chart for sample web application
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - web
+  - sample
+  - demo
+home: https://github.com/sample/app
+sources:
+  - https://github.com/sample/app
+maintainers:
+  - name: DevOps Team
+    email: devops@company.com

@@ -1,0 +1,141 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sample-app.fullname" . }}
+  labels:
+    {{- include "sample-app.labels" . | nindent 4 }}
+data:
+  index.html: |
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>MicroK8s Production Cluster</title>
+        <style>
+            body {
+                font-family: Arial, sans-serif;
+                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                color: white;
+                text-align: center;
+                padding: 50px;
+            }
+            .container {
+                max-width: 800px;
+                margin: 0 auto;
+                background: rgba(255,255,255,0.1);
+                padding: 30px;
+                border-radius: 10px;
+                backdrop-filter: blur(10px);
+            }
+            .status {
+                color: #4CAF50;
+                font-size: 24px;
+                font-weight: bold;
+            }
+            .info {
+                margin: 20px 0;
+                font-size: 18px;
+            }
+            .metrics {
+                background: rgba(0,0,0,0.2);
+                padding: 15px;
+                border-radius: 5px;
+                margin: 10px 0;
+            }
+            .helm-info {
+                background: rgba(255,255,255,0.2);
+                padding: 20px;
+                border-radius: 8px;
+                margin: 15px 0;
+            }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h1>🚀 MicroK8s Production Cluster</h1>
+            <div class="status">✅ All Systems Operational</div>
+            
+            <div class="helm-info">
+                <h2>📦 Helm-Managed Deployment</h2>
+                <div class="metrics">
+                    <strong>Chart:</strong> {{ .Chart.Name }}-{{ .Chart.Version }}<br>
+                    <strong>App Version:</strong> {{ .Chart.AppVersion }}<br>
+                    <strong>Release:</strong> {{ .Release.Name }}<br>
+                    <strong>Namespace:</strong> {{ .Release.Namespace }}
+                </div>
+            </div>
+            
+            <div class="info">
+                <h2>Cluster Information</h2>
+                <div class="metrics">
+                    <strong>Domain:</strong> {{ .Values.app.domain }}<br>
+                    <strong>Environment:</strong> {{ .Values.app.environment }}<br>
+                    <strong>Cluster Name:</strong> {{ .Values.app.clusterName }}<br>
+                    <strong>Replicas:</strong> {{ .Values.replicaCount }}<br>
+                    <strong>Ingress Controller:</strong> NGINX<br>
+                    <strong>SSL Certificate:</strong> Let's Encrypt (Auto-renewal enabled)<br>
+                    <strong>Monitoring:</strong> Prometheus + Grafana<br>
+                    <strong>Log Aggregation:</strong> Loki + Promtail (view in Grafana Explore)
+                </div>
+            </div>
+            
+            <div class="info">
+                <h2>Available Services</h2>
+                <div class="metrics">
+                    <a href="https://{{ .Values.app.grafanaHost }}" style="color: #4CAF50;">📊 Grafana (metrics + Loki logs)</a><br><br>
+                    <a href="/health" style="color: #2196F3;">🏥 Health Check Endpoint</a>
+                </div>
+            </div>
+            
+            <div class="info">
+                <h2>Pod Information</h2>
+                <div class="metrics">
+                    <strong>Pod Name:</strong> <span id="pod-name">Loading...</span><br>
+                    <strong>Pod IP:</strong> <span id="pod-ip">Loading...</span><br>
+                    <strong>Node:</strong> <span id="node-name">Loading...</span><br>
+                    <strong>Namespace:</strong> {{ .Release.Namespace }}<br>
+                    <strong>Timestamp:</strong> <span id="timestamp"></span>
+                </div>
+            </div>
+            
+            <div class="info">
+                <h2>Observability Stack</h2>
+                <div class="metrics">
+                    <strong>Metrics:</strong> <a href="http://{{ .Values.loadBalancerIP | default "localhost" }}:30090" style="color: #E91E63;">Prometheus</a><br>
+                    <strong>Logs:</strong> <a href="https://{{ .Values.app.grafanaHost }}/explore" style="color: #FF9800;">Grafana Explore (Loki)</a><br>
+                    <strong>Traces:</strong> <a href="https://jaeger.{{ .Values.app.domain }}" style="color: #9C27B0;">Jaeger</a> (if enabled)
+                </div>
+            </div>
+        </div>
+        
+        <script>
+            // Fetch pod information
+            fetch('/api/pod-info')
+                .then(response => response.json())
+                .then(data => {
+                    document.getElementById('pod-name').textContent = data.podName || 'Unknown';
+                    document.getElementById('pod-ip').textContent = data.podIP || 'Unknown';
+                    document.getElementById('node-name').textContent = data.nodeName || 'Unknown';
+                })
+                .catch(error => {
+                    console.error('Error fetching pod info:', error);
+                    document.getElementById('pod-name').textContent = 'Error loading';
+                    document.getElementById('pod-ip').textContent = 'Error loading';
+                    document.getElementById('node-name').textContent = 'Error loading';
+                });
+            
+            // Set current timestamp
+            document.getElementById('timestamp').textContent = new Date().toISOString();
+        </script>
+    </body>
+    </html>
+  health: |
+    {
+      "status": "healthy",
+      "timestamp": "{{ now | date "2006-01-02T15:04:05Z07:00" }}",
+      "version": "{{ .Chart.AppVersion }}",
+      "helm": {
+        "chart": "{{ .Chart.Name }}-{{ .Chart.Version }}",
+        "release": "{{ .Release.Name }}",
+        "namespace": "{{ .Release.Namespace }}"
+      }
+    }

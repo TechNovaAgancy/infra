@@ -1,0 +1,94 @@
+---
+# Use shell instead of community.general.snap — the snap module raises
+# IndexError when parsing snap list/info output on newer snapd (Ubuntu 24.04+).
+- name: Check if MicroK8s snap is installed
+  command: snap list microk8s
+  register: microk8s_snap_check
+  failed_when: false
+  changed_when: false
+
+- name: Install MicroK8s
+  command: snap install microk8s --classic --channel={{ microk8s_channel }}
+  when: microk8s_snap_check.rc != 0
+  register: microk8s_snap_install
+  async: 1800
+  poll: 30
+
+- name: Wait for MicroK8s to be ready
+  shell: microk8s status --wait-ready
+  register: microk8s_status
+  retries: 30
+  delay: 10
+  until: microk8s_status.rc == 0
+
+- name: Enable MicroK8s addons
+  shell: microk8s enable {{ item }}
+  loop: "{{ microk8s_plugins }}"
+  register: addon_enable
+  retries: 3
+  delay: 5
+
+- name: Enable Helm addon
+  shell: microk8s enable helm3
+  register: helm_enable
+  retries: 3
+  delay: 5
+
+- name: Wait for Helm to be available
+  shell: microk8s helm version
+  register: helm_version
+  retries: 10
+  delay: 5
+
+- name: Add essential Helm repositories
+  shell: |
+    microk8s helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
+    microk8s helm repo add jetstack https://charts.jetstack.io
+    microk8s helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+    microk8s helm repo add grafana https://grafana.github.io/helm-charts
+    microk8s helm repo add fluent https://fluent.github.io/helm-charts
+    microk8s helm repo update
+
+- name: Create kubectl alias
+  lineinfile:
+    path: "{{ ansible_env.HOME }}/.bashrc"
+    line: "alias kubectl='microk8s kubectl'"
+    create: yes
+
+- name: Add MicroK8s to PATH
+  lineinfile:
+    path: "{{ ansible_env.HOME }}/.bashrc"
+    line: "export PATH=/snap/bin:$PATH"
+    create: yes
+
+- name: Create .kube directory
+  file:
+    path: "{{ ansible_env.HOME }}/.kube"
+    state: directory
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: '0700'
+
+- name: Export MicroK8s kubeconfig
+  command: microk8s config
+  register: microk8s_kubeconfig
+  changed_when: false
+
+- name: Install kubeconfig for SSH user
+  copy:
+    content: "{{ microk8s_kubeconfig.stdout }}\n"
+    dest: "{{ ansible_env.HOME }}/.kube/config"
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: '0600'
+
+- name: Configure local kubeconfig for Ansible controller
+  import_tasks: kubeconfig_local.yml
+
+- name: Verify MicroK8s cluster status
+  shell: microk8s status
+  register: cluster_status
+
+- name: Display cluster status
+  debug:
+    var: cluster_status.stdout

@@ -1,0 +1,458 @@
+---
+# MicroK8s "ingress" addon creates IngressClass "nginx" without Helm ownership labels.
+- name: Disable MicroK8s built-in ingress addon
+  command: microk8s disable ingress
+  register: disable_microk8s_ingress
+  failed_when: false
+  changed_when: "'disabled' in (disable_microk8s_ingress.stdout | default('')) | lower"
+
+- name: Remove MicroK8s-managed IngressClass resources
+  command: microk8s kubectl delete ingressclass nginx public --ignore-not-found=true
+  register: remove_microk8s_ingressclass
+  retries: 6
+  delay: 20
+  until: remove_microk8s_ingressclass.rc == 0
+  failed_when: false
+  changed_when: "'deleted' in (remove_microk8s_ingressclass.stdout | default(''))"
+
+- name: Wait for MicroK8s ingress controller pods to terminate
+  shell: microk8s kubectl wait --for=delete pod -n ingress -l name=nginx-ingress-microk8s --timeout=180s
+  register: wait_ingress_pods_gone
+  failed_when: false
+  changed_when: false
+
+- name: Wait for MicroK8s API after ingress addon changes
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    for i in $(seq 1 36); do
+      if microk8s kubectl get nodes --request-timeout=15s --no-headers 2>/dev/null | grep -q Ready; then
+        exit 0
+      fi
+      sleep 10
+    done
+    exit 1
+  changed_when: false
+
+- name: Create ingress observability namespace
+  shell: microk8s kubectl create namespace ingress-observability --dry-run=client -o yaml | microk8s kubectl apply --validate=false -f -
+  register: ingress_obs_ns
+  retries: 8
+  delay: 20
+  until: ingress_obs_ns.rc == 0
+
+- name: Create enhanced NGINX Ingress Controller values with observability
+  copy:
+    dest: /tmp/ingress-nginx-enhanced-values.yaml
+    content: |
+      controller:
+        replicaCount: {{ ingress_controller_replicas }}
+        image:
+          repository: registry.k8s.io/ingress-nginx/controller
+          tag: "v1.9.5"
+        service:
+          type: LoadBalancer
+          loadBalancerIP: "{{ ingress_load_balancer_ip }}"
+          externalTrafficPolicy: Local
+          annotations:
+            prometheus.io/scrape: "true"
+            prometheus.io/port: "10254"
+            prometheus.io/path: "/metrics"
+        publishService:
+          enabled: true
+        config:
+          use-forwarded-headers: "true"
+          compute-full-forwarded-for: "true"
+          proxy-buffer-size: "16k"
+          client-max-body-size: "50m"
+          proxy-body-size: "50m"
+          log-format-upstream: '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" $request_length $request_time [$proxy_upstream_name] [$proxy_alternative_upstream_name] $upstream_addr $upstream_response_length $upstream_response_time $upstream_status'
+          # ModSecurity + SecResponseBodyAccess breaks Grafana/SPA assets over HTTP/2
+          # (browser: net::ERR_HTTP2_PROTOCOL_ERROR on /login). Disabled for observability UIs.
+          enable-modsecurity: "false"
+          enable-owasp-modsecurity-crs: "false"
+        admissionWebhooks:
+          enabled: false
+        metrics:
+          enabled: true
+          service:
+            annotations:
+              prometheus.io/scrape: "true"
+              prometheus.io/port: "10254"
+              prometheus.io/path: "/metrics"
+          serviceMonitor:
+            enabled: true
+            namespace: ingress-observability
+            additionalLabels:
+              release: {{ prometheus_helm_release }}
+          prometheusRule:
+            enabled: false
+        resources:
+          limits:
+            cpu: 1000m
+            memory: 1Gi
+          requests:
+            cpu: 200m
+            memory: 256Mi
+        nodeSelector:
+          environment: production
+        tolerations:
+        - key: "node-role.kubernetes.io/master"
+          operator: "Exists"
+          effect: "NoSchedule"
+        affinity:
+          podAntiAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                  - key: app.kubernetes.io/name
+                    operator: In
+                    values:
+                    - ingress-nginx
+                topologyKey: kubernetes.io/hostname
+        podSecurityPolicy:
+          enabled: false
+
+      defaultBackend:
+        enabled: true
+        image:
+          repository: registry.k8s.io/defaultbackend-amd64
+          tag: "1.5"
+        resources:
+          limits:
+            cpu: 10m
+            memory: 20Mi
+          requests:
+            cpu: 10m
+            memory: 20Mi
+
+      rbac:
+        create: true
+
+      serviceAccount:
+        create: true
+        name: ""
+
+      podSecurityPolicy:
+        enabled: false
+
+      ingressClassResource:
+        name: {{ ingress_class }}
+        enabled: true
+        default: true
+
+- name: Create ingress namespace for Helm chart
+  shell: microk8s kubectl create namespace ingress --dry-run=client -o yaml | microk8s kubectl apply --validate=false -f -
+  register: ingress_ns
+  retries: 8
+  delay: 20
+  until: ingress_ns.rc == 0
+
+- name: Label ingress namespace for sample-app network policies
+  shell: microk8s kubectl label namespace ingress name=ingress --overwrite
+  changed_when: false
+
+- name: Clear stale Helm lock for ingress-nginx if present
+  shell: |
+    set -eu
+    NS=ingress
+    REL=ingress-nginx
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-install" --ignore-not-found=true
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-upgrade" --ignore-not-found=true
+    microk8s kubectl delete secret -n "$NS" -l "owner=helm,name=${REL},status=pending-rollback" --ignore-not-found=true
+  changed_when: false
+  failed_when: false
+
+- name: Install enhanced NGINX Ingress Controller with observability
+  shell: |
+    set -eu
+    microk8s start 2>/dev/null || true
+    microk8s status --wait-ready
+    run_ingress_helm() {
+      microk8s helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx \
+        --namespace ingress \
+        --values /tmp/ingress-nginx-enhanced-values.yaml \
+        --timeout=20m
+    }
+    if ! run_ingress_helm 2> /tmp/ingress-helm.err; then
+      if grep -q 'another operation (install/upgrade/rollback) is in progress' /tmp/ingress-helm.err; then
+        microk8s kubectl delete secret -n ingress -l owner=helm,name=ingress-nginx,status=pending-install --ignore-not-found=true
+        microk8s kubectl delete secret -n ingress -l owner=helm,name=ingress-nginx,status=pending-upgrade --ignore-not-found=true
+        microk8s kubectl delete secret -n ingress -l owner=helm,name=ingress-nginx,status=pending-rollback --ignore-not-found=true
+        run_ingress_helm
+      else
+        cat /tmp/ingress-helm.err >&2
+        exit 1
+      fi
+    fi
+  register: ingress_helm_install
+  retries: 3
+  delay: 45
+  until: ingress_helm_install.rc == 0
+
+- name: Wait for ingress-nginx controller pods after Helm install
+  shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=ingress-nginx -n ingress --timeout=600s
+  changed_when: false
+  retries: 5
+  delay: 30
+  until: ingress_pods_ready.rc == 0
+  register: ingress_pods_ready
+
+- name: Create Ingress Controller ServiceMonitor
+  copy:
+    dest: /tmp/ingress-controller-servicemonitor.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: ServiceMonitor
+      metadata:
+        name: ingress-nginx-controller
+        namespace: {{ prometheus_namespace }}
+        labels:
+          app: ingress-nginx
+          release: {{ prometheus_helm_release }}
+      spec:
+        selector:
+          matchLabels:
+            app.kubernetes.io/name: ingress-nginx
+            app.kubernetes.io/component: controller
+        namespaceSelector:
+          matchNames:
+            - ingress
+        endpoints:
+        - port: metrics
+          interval: 30s
+          path: /metrics
+          honorLabels: true
+
+# ServiceMonitor applied in observability.yml after Prometheus Operator is installed.
+
+- name: Create Ingress Controller Dashboard for Grafana
+  copy:
+    dest: /tmp/ingress-dashboard.json
+    content: |
+      {% raw %}
+      {
+        "dashboard": {
+          "id": null,
+          "title": "NGINX Ingress Controller",
+          "tags": ["nginx", "ingress", "kubernetes"],
+          "timezone": "browser",
+          "panels": [
+            {
+              "title": "Request Rate",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "rate(nginx_ingress_controller_requests[5m])",
+                  "legendFormat": "{{method}} {{status}}"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Requests/sec"
+                }
+              ]
+            },
+            {
+              "title": "Response Time",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "histogram_quantile(0.50, rate(nginx_ingress_controller_request_duration_seconds_bucket[5m]))",
+                  "legendFormat": "50th percentile"
+                },
+                {
+                  "expr": "histogram_quantile(0.95, rate(nginx_ingress_controller_request_duration_seconds_bucket[5m]))",
+                  "legendFormat": "95th percentile"
+                },
+                {
+                  "expr": "histogram_quantile(0.99, rate(nginx_ingress_controller_request_duration_seconds_bucket[5m]))",
+                  "legendFormat": "99th percentile"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Seconds"
+                }
+              ]
+            },
+            {
+              "title": "Error Rate",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "rate(nginx_ingress_controller_requests{status=~\"5..\"}[5m]) / rate(nginx_ingress_controller_requests[5m]) * 100",
+                  "legendFormat": "5xx Error Rate"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Percentage",
+                  "max": 100,
+                  "min": 0
+                }
+              ]
+            },
+            {
+              "title": "Active Connections",
+              "type": "graph",
+              "targets": [
+                {
+                  "expr": "nginx_ingress_controller_connections_active",
+                  "legendFormat": "Active Connections"
+                }
+              ],
+              "yAxes": [
+                {
+                  "label": "Connections"
+                }
+              ]
+            }
+          ]
+        }
+      }
+      {% endraw %}
+
+- name: Create ConfigMap for Ingress Dashboard
+  shell: |
+    microk8s kubectl create configmap ingress-dashboard \
+      --from-file=/tmp/ingress-dashboard.json \
+      --namespace {{ prometheus_namespace }} \
+      --dry-run=client -o yaml | microk8s kubectl apply -f -
+
+- name: Create Ingress Log Aggregation ConfigMap
+  copy:
+    dest: /tmp/ingress-log-config.yaml
+    content: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: ingress-nginx-log-config
+        namespace: ingress
+      data:
+        fluent.conf: |
+          <source>
+            @type tail
+            path /var/log/nginx/access.log
+            pos_file /var/log/fluentd/nginx.access.log.pos
+            tag nginx.access
+            format json
+            time_key time
+            time_format %Y-%m-%dT%H:%M:%S.%NZ
+          </source>
+          
+          <source>
+            @type tail
+            path /var/log/nginx/error.log
+            pos_file /var/log/fluentd/nginx.error.log.pos
+            tag nginx.error
+            format /^(?<time>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) \[(?<log_level>\w+)\] (?<pid>\d+)#(?<tid>\d+): (?<message>.*)$/
+            time_format %Y/%m/%d %H:%M:%S
+          </source>
+          
+          <filter nginx.**>
+            @type kubernetes_metadata
+          </filter>
+          
+          <match nginx.**>
+            @type elasticsearch
+            host elasticsearch.{{ prometheus_namespace }}.svc.cluster.local
+            port 9200
+            index_name nginx-logs
+            type_name _doc
+          </match>
+
+- name: Apply Ingress Log Configuration
+  shell: microk8s kubectl apply -f /tmp/ingress-log-config.yaml
+
+- name: Create Ingress Alerting Rules
+  copy:
+    dest: /tmp/ingress-alerting.yaml
+    content: |
+      apiVersion: monitoring.coreos.com/v1
+      kind: PrometheusRule
+      metadata:
+        name: ingress-nginx-alerts
+        namespace: {{ prometheus_namespace }}
+        labels:
+          app: ingress-nginx
+          release: {{ prometheus_helm_release }}
+      spec:
+        groups:
+        - name: ingress-nginx.rules
+          rules:
+          - alert: NGINXIngressHighErrorRate
+            expr: rate(nginx_ingress_controller_requests{status=~"5.."}[5m]) / rate(nginx_ingress_controller_requests[5m]) * 100 > 5
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "NGINX Ingress high error rate"
+              description: "NGINX Ingress error rate is {{ '{{ $value }}' }}% for {{ '{{ $labels.ingress }}' }}"
+          
+          - alert: NGINXIngressHighLatency
+            expr: histogram_quantile(0.95, rate(nginx_ingress_controller_request_duration_seconds_bucket[5m])) > 1
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "NGINX Ingress high latency"
+              description: "95th percentile latency is {{ '{{ $value }}' }}s for {{ '{{ $labels.ingress }}' }}"
+          
+          - alert: NGINXIngressControllerDown
+            expr: up{job="ingress-nginx-controller"} == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "NGINX Ingress Controller is down"
+              description: "NGINX Ingress Controller {{ '{{ $labels.instance }}' }} is down"
+
+# PrometheusRule applied in observability.yml after Prometheus Operator is installed.
+
+- name: Wait for enhanced Ingress Controller pods to be ready
+  shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=ingress-nginx -n ingress --timeout=300s
+
+- name: Request MetalLB IP on ingress controller Service
+  shell: |
+    microk8s kubectl annotate svc ingress-nginx-controller -n ingress \
+      metallb.universe.tf/loadBalancerIPs- 2>/dev/null || true
+    microk8s kubectl patch svc ingress-nginx-controller -n ingress --type merge \
+      -p '{"spec":{"loadBalancerIP":"{{ ingress_load_balancer_ip }}"}}'
+  register: ingress_svc_patch
+  failed_when: false
+  changed_when: ingress_svc_patch.rc == 0
+
+- name: Wait for ingress LoadBalancer IP from MetalLB
+  shell: |
+    set -eu
+    expected="{{ ingress_load_balancer_ip }}"
+    for i in $(seq 1 72); do
+      ip=$(microk8s kubectl get svc -n ingress ingress-nginx-controller -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)
+      if [ -n "$ip" ] && [ "$ip" = "$expected" ]; then
+        echo "Ingress LoadBalancer IP: $ip"
+        exit 0
+      fi
+      sleep 5
+    done
+    microk8s kubectl get svc -n ingress ingress-nginx-controller -o wide
+    microk8s kubectl get pods -n metallb-system
+    exit 1
+  register: wait_ingress_lb_ip
+  changed_when: false
+  failed_when: false
+
+- name: Warn if ingress LoadBalancer IP is not assigned yet
+  debug:
+    msg: "Ingress EXTERNAL-IP not {{ ingress_load_balancer_ip }} yet; check MetalLB speaker and IP pool. Continuing playbook."
+  when: wait_ingress_lb_ip.rc != 0
+
+- name: Verify enhanced Ingress Controller status
+  shell: microk8s kubectl get pods,svc -n ingress
+  register: enhanced_ingress_status
+
+- name: Display enhanced Ingress Controller status
+  debug:
+    var: enhanced_ingress_status.stdout

@@ -1,0 +1,16 @@
+---
+collections:
+  - name: community.general
+    source: https://galaxy.ansible.com
+    version: ">=6.0.0"
+  - name: kubernetes.core
+    source: https://galaxy.ansible.com
+    version: ">=2.4.0"
+  - name: community.docker
+    source: https://galaxy.ansible.com
+    version: ">=3.0.0"
+
+roles:
+  - name: geerlingguy.docker
+    source: https://galaxy.ansible.com
+    version: ">=5.0.0"
