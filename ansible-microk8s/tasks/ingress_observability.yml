@@ -53,8 +53,10 @@
         service:
           type: LoadBalancer
           loadBalancerIP: "{{ ingress_load_balancer_ip }}"
-          externalTrafficPolicy: Local
+          # Cluster (not Local) so MetalLB can share the single public IP with Postgres :5432.
+          externalTrafficPolicy: Cluster
           annotations:
+            metallb.io/allow-shared-ip: platform-public
             prometheus.io/scrape: "true"
             prometheus.io/port: "10254"
             prometheus.io/path: "/metrics"
