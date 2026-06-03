@@ -149,7 +149,12 @@
           solvers:
           - http01:
               ingress:
-                class: {{ ingress_class }}
+                ingressClassName: {{ ingress_class }}
+                ingressTemplate:
+                  metadata:
+                    annotations:
+                      nginx.ingress.kubernetes.io/ssl-redirect: "false"
+                      nginx.ingress.kubernetes.io/priority: "10000"
 
 - name: Create Let's Encrypt ClusterIssuer for staging
   copy:
@@ -168,7 +173,12 @@
           solvers:
           - http01:
               ingress:
-                class: {{ ingress_class }}
+                ingressClassName: {{ ingress_class }}
+                ingressTemplate:
+                  metadata:
+                    annotations:
+                      nginx.ingress.kubernetes.io/ssl-redirect: "false"
+                      nginx.ingress.kubernetes.io/priority: "10000"
 
 - name: Apply Let's Encrypt ClusterIssuers
   shell: |
