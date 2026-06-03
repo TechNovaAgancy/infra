@@ -116,5 +116,70 @@ curl -k https://grafana.dev.taqseem.technovagancy.com
 | `ERR_HTTP2_PROTOCOL_ERROR` on Grafana `/login` | Ingress ModSecurity disabled in playbook; re-run `ingress_observability.yml` + `observability.yml` (Grafana Helm upgrade) |
 | SSL untrusted / "broken" in browser | Certs were likely **staging** (`letsencrypt-staging`). Use `letsencrypt_environment=prod` and re-run `tls_reissue.yml` tasks |
 | Certificates not issued | DNS must point to LB IP; HTTP-01 must reach ingress on port 80 |
+| **technovagancy.com TLS / ACME 404** | See [TLS for apex domains](#tls-for-apex-domains-technovagancycom) below |
 | Loki `Forbidden: updates to statefulset spec` | Playbook reinstalls Loki release + PVCs; or on server: `helm uninstall loki -n monitoring` then re-run from `Install Loki stack` |
 | Grafana PVC `can not be less than previous value` | Playbook reinstalls Grafana + PVC; persistence size is 10Gi |
+
+## TLS for apex domains (technovagancy.com)
+
+cert-manager uses **HTTP-01** via the `letsencrypt-prod` ClusterIssuer. The issuer must use `ingressClassName: nginx` (not deprecated `class: nginx`) so ACME solver ingresses are picked up by ingress-nginx.
+
+### ClusterIssuer requirements (in `tasks/cert_manager.yml`)
+
+- `ingressClassName: {{ ingress_class }}` on the HTTP-01 solver
+- `nginx.ingress.kubernetes.io/ssl-redirect: "false"` on solver ingresses (via `ingressTemplate`)
+- `nginx.ingress.kubernetes.io/priority: "10000"` on solver ingresses (higher than app ingress)
+
+Re-apply issuers after changing the playbook:
+
+```bash
+ansible-playbook -i inventory/hosts site.yml --start-at-task "Create Let's Encrypt ClusterIssuer for production"
+```
+
+Or patch live:
+
+```bash
+kubectl apply -f /tmp/letsencrypt-prod-issuer.yaml   # generated on server by Ansible
+```
+
+### App ingress requirements (Technova / any app on apex)
+
+Annotate the app Ingress:
+
+```yaml
+cert-manager.io/cluster-issuer: letsencrypt-prod
+acme.cert-manager.io/http01-edit-in-place: "true"
+nginx.ingress.kubernetes.io/ssl-redirect: "false"
+nginx.ingress.kubernetes.io/priority: "100"
+cert-manager.io/issue-temporary-certificate: "false"
+```
+
+### Reset a stuck certificate
+
+```bash
+kubectl delete certificate,certificaterequest,order,challenge --all -n technova
+kubectl delete secret technova-landing-page-tls -n technova
+# ingress-shim recreates the Certificate from the Ingress TLS block
+kubectl get certificate -n technova -w
+```
+
+### If ACME keeps failing with `404` from Let's Encrypt (IPv6)
+
+Let's Encrypt validates over **IPv6** when an **AAAA** record exists. If nginx logs show cert-manager self-check succeeding (HTTP 200) but LE still reports `404` from `2a02:4780:…`, the validator may not reach the cluster solver.
+
+**Fix at DNS (Hostinger / dns-parking.com):**
+
+1. Remove the **AAAA** record for `technovagancy.com` (keep only **A → load_balancer_ip**).
+2. Wait 5–10 minutes for DNS propagation.
+3. Reset the certificate (commands above).
+4. After a valid cert is issued, you may re-add AAAA only if IPv6 routing to MetalLB is confirmed.
+
+Also respect Let's Encrypt **failed validation rate limit** (5 failures / hostname / hour). Avoid repeated manual deletes during the limit window.
+
+### Verify TLS
+
+```bash
+kubectl get certificate,order,challenge -n technova
+kubectl get secret technova-landing-page-tls -n technova -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -issuer -dates
+curl -vI https://technovagancy.com/
+```
