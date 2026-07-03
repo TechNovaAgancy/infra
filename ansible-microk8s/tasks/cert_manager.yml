@@ -11,9 +11,21 @@
   copy:
     dest: /tmp/cert-manager-values.yaml
     content: |
-      # CRDs usually already exist (MicroK8s cert-manager addon or prior install).
-      installCRDs: false
-      
+      installCRDs: true
+
+      # Single-node MicroK8s has a flaky API server (brief "connection refused"
+      # blips). With cert-manager's default lease (60s) / renew deadline (40s),
+      # the controller loses its leader-election lease during those blips and
+      # exits ("leader election lost"), which aborts in-flight ACME HTTP-01
+      # challenges before they are presented to Let's Encrypt. Widen the lease
+      # timeouts so the controller rides through short API outages instead of
+      # crash-looping. Constraint: retryPeriod < renewDeadline < leaseDuration.
+      global:
+        leaderElection:
+          leaseDuration: 120s
+          renewDeadline: 90s
+          retryPeriod: 20s
+
       replicaCount: {{ cert_manager_replicas }}
       
       resources:
@@ -116,14 +128,21 @@
   retries: 2
   delay: 30
   until: cert_manager_helm.rc == 0
-  when: cert_manager_deployed.stdout | length == 0
+  # Always run `helm upgrade --install` (it is idempotent) so changes to the
+  # values above — e.g. leader-election timeouts or replica count — are applied
+  # to an existing cert-manager release instead of being silently skipped.
 
-- name: Note cert-manager already present (MicroK8s addon or prior Helm)
-  debug:
-    msg: >-
-      cert-manager deployment already exists in {{ certmanager_namespace }};
-      skipping Helm install. ClusterIssuers will still be applied.
-  when: cert_manager_deployed.stdout | length > 0
+- name: Pre-pull ACME HTTP-01 solver image on all nodes
+  shell: |
+    set -eu
+    TAG="$(microk8s helm list -n {{ certmanager_namespace }} -o json 2>/dev/null \
+      | python3 -c "import sys,json; r=json.load(sys.stdin);
+    print(r[0]['app_version'] if r else '{{ certmanager_version | regex_replace('^v', '') }}')" 2>/dev/null || true)"
+    TAG="${TAG:-{{ certmanager_version | regex_replace('^v', '') }}}"
+    IMG="quay.io/jetstack/cert-manager-acmesolver:${TAG}"
+    echo "Pulling ${IMG}"
+    microk8s ctr image pull "${IMG}" || microk8s ctr images pull "${IMG}"
+  changed_when: true
 
 - name: Wait for cert-manager pods to be ready
   shell: microk8s kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=cert-manager -n {{ certmanager_namespace }} --timeout=300s
@@ -184,6 +203,10 @@
   shell: |
     microk8s kubectl apply -f /tmp/letsencrypt-prod-issuer.yaml
     microk8s kubectl apply -f /tmp/letsencrypt-staging-issuer.yaml
+  register: cluster_issuers_apply
+  retries: 10
+  delay: 15
+  until: cluster_issuers_apply.rc == 0
 
 # PrometheusRule for cert-manager is applied in observability.yml (after Prometheus Operator CRDs exist).
 

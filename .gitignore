@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+
+# Ansible
+ansible-microk8s/ansible.log
+ansible-microk8s/*.retry
+ansible-microk8s/.ansible/
+
+# Generated kubeconfigs (contain cluster credentials)
+ansible-microk8s/kubeconfigs/*
+!ansible-microk8s/kubeconfigs/.gitkeep
+
+# Local collections / roles (if installed outside requirements)
+ansible-microk8s/collections/
+ansible-microk8s/roles/
+
+# Secrets and local overrides
+.env
+.env.*
+*.pem
+*.key
+*_rsa
+id_rsa*

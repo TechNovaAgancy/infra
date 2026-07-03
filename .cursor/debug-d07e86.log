@@ -1,0 +1,5 @@
+{"sessionId":"d07e86","runId":"pre-fix","hypothesisId":"H1","location":"debug-site.sh:dns","message":"public_dns","data":{"a":"161.97.135.93","aaaa":"2a02:c207:2330:1908::1","expected":"47.84.229.191"},"timestamp":1783049654000}
+{"sessionId":"d07e86","runId":"pre-fix","hypothesisId":"H1","location":"debug-site.sh:curl_host","message":"https_via_public_dns","data":{"http_code":"200","remote_ip":"161.97.135.93"},"timestamp":1783049658000}
+{"sessionId":"d07e86","runId":"pre-fix","hypothesisId":"H2","location":"debug-site.sh:curl_resolve","message":"https_forced_to_cluster_ip","data":{"http_code":"200","forced_ip":"47.84.229.191"},"timestamp":1783049659000}
+{"sessionId":"d07e86","runId":"pre-fix","hypothesisId":"H3","location":"debug-site.sh:acme","message":"http_root_status","data":{"http_code":"308"},"timestamp":1783049661000}
+{"sessionId":"d07e86","runId":"pre-fix","hypothesisId":"H4","location":"debug-site.sh:cert","message":"tls_certificate_ready","data":{"ready":"False"},"timestamp":1783049661000}

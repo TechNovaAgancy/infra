@@ -1,8 +1,15 @@
 [microk8s_nodes]
-# Replace with your actual server IPs
-node1 ansible_host=161.97.135.93
-# node2 ansible_host=192.168.1.11
-# node3 ansible_host=192.168.1.12
+node1 ansible_host=47.84.229.191
+
+[microk8s_nodes:vars]
+cluster_name=technova
+domain_name=technovagancy.com
+cluster_issuer_email=admin@technovagancy.com
+load_balancer_ip=47.84.229.191
+metallb_address_pool=172.16.44.227-172.16.44.227
+enable_observability=false
+enable_sample_app=false
+letsencrypt_environment=prod
 
 [microk8s_cluster:children]
 microk8s_nodes
@@ -10,26 +17,5 @@ microk8s_nodes
 [all:vars]
 ansible_user=root
 ansible_ssh_private_key_file=~/.ssh/id_ed25519
-# MicroK8s configuration
 microk8s_channel=1.29/stable
 microk8s_addons="dns hostpath-storage metrics-server registry"
-
-# Cluster name for kubeconfig file + kubectl context (override env CLUSTER_NAME)
-cluster_name=taqseem-dev
-
-# Domain configuration (app URL: hello-world.dev.taqseem.technovagancy.com)
-domain_name=dev.taqseem.technovagancy.com
-cluster_issuer_email=admin@technovagancy.com
-
-# Load balancer configuration
-load_balancer_ip=161.97.135.93
-
-# Observability configuration
-grafana_admin_password=admin123
-# grafana_host=grafana.dev.taqseem.technovagancy.com
-prometheus_retention=30d
-# Logs: default Loki (via observability.yml). Uncomment for Elasticsearch + Kibana:
-# enable_log_aggregation=true
-
-# Let's Encrypt: prod | staging (staging certs show as untrusted in browsers)
-letsencrypt_environment=prod

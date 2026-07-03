@@ -3,10 +3,21 @@
 ## Prerequisites
 
 - Ubuntu server with SSH as `root` (see `inventory/hosts`)
-- DNS A records → `load_balancer_ip`:
-  - `hello-world.dev.taqseem.technovagancy.com` (sample app)
-  - `grafana.dev.taqseem.technovagancy.com` (Grafana)
+- DNS A record for `domain_name` → `load_balancer_ip` (required for Let's Encrypt prod certs)
+- For **full** profile: also point `hello-world.<domain_name>` and `grafana.<domain_name>` at `load_balancer_ip`
 - Ansible on your laptop: `pip install ansible`
+
+## Minimal install (ingress + cert-manager + MetalLB only)
+
+Skip Prometheus, Loki, Grafana, and the sample app:
+
+```ini
+# inventory/hosts
+enable_observability=false
+enable_sample_app=false
+```
+
+Then run the same playbook — optional stacks are gated in `site.yml`. cert-manager ClusterIssuers are still installed and ready for your own Ingress resources.
 
 ## Full inventory run (recommended)
 
@@ -148,11 +159,12 @@ Annotate the app Ingress:
 
 ```yaml
 cert-manager.io/cluster-issuer: letsencrypt-prod
-acme.cert-manager.io/http01-edit-in-place: "true"
 nginx.ingress.kubernetes.io/ssl-redirect: "false"
 nginx.ingress.kubernetes.io/priority: "100"
 cert-manager.io/issue-temporary-certificate: "false"
 ```
+
+Do **not** set `acme.cert-manager.io/http01-edit-in-place` on apex hosts: cert-manager should create a dedicated solver Ingress (priority `10000` from the ClusterIssuer) so HTTP-01 is not routed to the app while the solver pod starts.
 
 ### Reset a stuck certificate
 
@@ -163,18 +175,31 @@ kubectl delete secret technova-landing-page-tls -n technova
 kubectl get certificate -n technova -w
 ```
 
-### If ACME keeps failing with `404` from Let's Encrypt (IPv6)
+### cert-manager crash-loop (`leader election lost`)
 
-Let's Encrypt validates over **IPv6** when an **AAAA** record exists. If nginx logs show cert-manager self-check succeeding (HTTP 200) but LE still reports `404` from `2a02:4780:…`, the validator may not reach the cluster solver.
+On single-node MicroK8s the API server can briefly refuse connections (`10.152.183.1:443: connection refused`). With default leader-election timeouts, cert-manager exits and aborts in-flight ACME challenges.
 
-**Fix at DNS (Hostinger / dns-parking.com):**
+**Infra fix (Ansible):** `tasks/cert_manager.yml` sets `global.leaderElection` (`leaseDuration: 120s`, `renewDeadline: 90s`, `retryPeriod: 20s`) and `replicaCount: 1`. Re-apply:
 
-1. Remove the **AAAA** record for `technovagancy.com` (keep only **A → load_balancer_ip**).
-2. Wait 5–10 minutes for DNS propagation.
-3. Reset the certificate (commands above).
-4. After a valid cert is issued, you may re-add AAAA only if IPv6 routing to MetalLB is confirmed.
+```bash
+ansible-playbook -i inventory/hosts site.yml --tags cert_manager
+```
 
-Also respect Let's Encrypt **failed validation rate limit** (5 failures / hostname / hour). Avoid repeated manual deletes during the limit window.
+Confirm pods stay at **0 restarts** for 30+ minutes: `kubectl get pods -n cert-manager`.
+
+### If ACME fails with `404` from Let's Encrypt (IPv6)
+
+Let's Encrypt validates over **IPv6** when an **AAAA** record exists. MetalLB only advertises the **IPv4** `load_balancer_ip`; IPv6 hits the host address directly.
+
+**Infra fix (preferred, single-node):** `ingress_controller_host_network: true` in `group_vars/all.yml` — ingress-nginx binds `:80`/`:443` on both IPv4 and IPv6. Re-apply:
+
+```bash
+ansible-playbook -i inventory/hosts site.yml --tags ingress
+```
+
+**DNS fallback** if hostNetwork cannot be used: remove the **AAAA** record (keep **A → load_balancer_ip**), wait 5–10 minutes, then reset the certificate.
+
+Respect Let's Encrypt **failed validation rate limit** (5 failures / hostname / hour). Avoid repeated manual deletes during the limit window.
 
 ### Verify TLS
 

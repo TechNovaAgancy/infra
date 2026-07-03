@@ -40,6 +40,7 @@
   retries: 8
   delay: 20
   until: ingress_obs_ns.rc == 0
+  when: enable_observability | default(false) | bool
 
 - name: Create enhanced NGINX Ingress Controller values with observability
   copy:
@@ -47,6 +48,10 @@
     content: |
       controller:
         replicaCount: {{ ingress_controller_replicas }}
+        # Single-node apex domains with AAAA: LE validates over IPv6; hostNetwork
+        # ensures the same ingress-nginx instance serves ACME on v4 and v6.
+        hostNetwork: {{ ingress_controller_host_network | bool }}
+        dnsPolicy: {{ 'ClusterFirstWithHostNet' if (ingress_controller_host_network | bool) else 'ClusterFirst' }}
         image:
           repository: registry.k8s.io/ingress-nginx/controller
           tag: "v1.9.5"
@@ -83,7 +88,7 @@
               prometheus.io/port: "10254"
               prometheus.io/path: "/metrics"
           serviceMonitor:
-            enabled: true
+            enabled: {{ enable_observability | default(false) | bool }}
             namespace: ingress-observability
             additionalLabels:
               release: {{ prometheus_helm_release }}
@@ -227,6 +232,7 @@
           interval: 30s
           path: /metrics
           honorLabels: true
+  when: enable_observability | default(false) | bool
 
 # ServiceMonitor applied in observability.yml after Prometheus Operator is installed.
 
@@ -316,6 +322,7 @@
         }
       }
       {% endraw %}
+  when: enable_observability | default(false) | bool
 
 - name: Create ConfigMap for Ingress Dashboard
   shell: |
@@ -323,6 +330,7 @@
       --from-file=/tmp/ingress-dashboard.json \
       --namespace {{ prometheus_namespace }} \
       --dry-run=client -o yaml | microk8s kubectl apply -f -
+  when: enable_observability | default(false) | bool
 
 - name: Create Ingress Log Aggregation ConfigMap
   copy:
@@ -365,9 +373,11 @@
             index_name nginx-logs
             type_name _doc
           </match>
+  when: enable_observability | default(false) | bool
 
 - name: Apply Ingress Log Configuration
   shell: microk8s kubectl apply -f /tmp/ingress-log-config.yaml
+  when: enable_observability | default(false) | bool
 
 - name: Create Ingress Alerting Rules
   copy:
@@ -411,6 +421,7 @@
             annotations:
               summary: "NGINX Ingress Controller is down"
               description: "NGINX Ingress Controller {{ '{{ $labels.instance }}' }} is down"
+  when: enable_observability | default(false) | bool
 
 # PrometheusRule applied in observability.yml after Prometheus Operator is installed.
 

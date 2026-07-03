@@ -22,14 +22,16 @@
   failed_when: false
 
 - name: Check if MetalLB addon is enabled
-  shell: microk8s status 2>/dev/null | grep -E '^\s+metallb\s' || true
-  register: metallb_addon_line
+  shell: |
+    microk8s status 2>/dev/null | awk '/^  enabled:/{e=1;next} /^  disabled:/{e=0} e && $1=="metallb"{exit 0} END{exit 1}'
+  register: metallb_addon_enabled
   changed_when: false
+  failed_when: false
 
 - name: Enable MetalLB via MicroK8s addon
-  shell: microk8s enable metallb:{{ load_balancer_ip }}-{{ load_balancer_ip }}
+  shell: microk8s enable metallb:{{ metallb_address_pool }}
   register: metallb_enable
-  when: metallb_addon_line.stdout | length == 0
+  when: metallb_addon_enabled.rc != 0
   async: 1800
   poll: 30
 
@@ -86,7 +88,14 @@
     set -eu
     microk8s start 2>/dev/null || true
     microk8s status --wait-ready
-    microk8s kubectl apply --validate=false -f /tmp/metallb-pool.yaml
+    out=$(microk8s kubectl apply --validate=false -f /tmp/metallb-pool.yaml 2>&1) || rc=$?
+    echo "$out"
+    if [ "${rc:-0}" -eq 0 ]; then exit 0; fi
+    if echo "$out" | grep -qE 'overlaps with already defined|already exists'; then
+      echo "MetalLB pool already configured by addon — continuing"
+      exit 0
+    fi
+    exit "${rc:-1}"
   register: metallb_pool_apply
   retries: 8
   delay: 20

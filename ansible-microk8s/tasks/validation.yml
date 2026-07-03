@@ -34,10 +34,12 @@
 - name: Validate observability stack
   shell: microk8s kubectl get pods -n {{ prometheus_namespace }}
   register: observability_validation
+  when: enable_observability | default(false) | bool
 
 - name: Validate sample application
   shell: microk8s kubectl get all -n {{ sample_app_namespace }}
   register: sample_app_validation
+  when: enable_sample_app | default(false) | bool
 
 - name: Validate certificates
   shell: microk8s kubectl get certificates --all-namespaces
@@ -56,16 +58,19 @@
   shell: microk8s kubectl get pods -n {{ prometheus_namespace }} -o name | grep -c prometheus-grafana || true
   register: bundled_grafana_count
   failed_when: (bundled_grafana_count.stdout | trim | int) > 0
+  when: enable_observability | default(false) | bool
 
 - name: Validate standalone Grafana deployment
   shell: microk8s kubectl get pods -n {{ grafana_namespace }} -l app.kubernetes.io/name=grafana --no-headers
   register: grafana_pod_validation
   failed_when: grafana_pod_validation.stdout_lines | length == 0 or 'Running' not in grafana_pod_validation.stdout
+  when: enable_observability | default(false) | bool
 
 - name: Validate Grafana ingress TLS host
   shell: microk8s kubectl get ingress -n {{ grafana_namespace }} -o jsonpath='{.items[*].spec.tls[*].hosts[*]}'
   register: grafana_ingress_hosts
   failed_when: grafana_host not in grafana_ingress_hosts.stdout
+  when: enable_observability | default(false) | bool
 
 - name: Create comprehensive validation report
   copy:
@@ -106,11 +111,11 @@
       
       6. OBSERVABILITY STACK STATUS
       ============================
-      {{ observability_validation.stdout }}
+      {% if enable_observability | default(false) | bool %}{{ observability_validation.stdout }}{% else %}(skipped — enable_observability=false){% endif %}
       
       7. SAMPLE APPLICATION STATUS
       ===========================
-      {{ sample_app_validation.stdout }}
+      {% if enable_sample_app | default(false) | bool %}{{ sample_app_validation.stdout }}{% else %}(skipped — enable_sample_app=false){% endif %}
       
       8. CERTIFICATES STATUS
       =====================
@@ -123,10 +128,14 @@
       
       10. SERVICE ENDPOINTS
       ====================
-      - Grafana: {{ grafana_url }}
-      - Sample App: https://{{ sample_app_name }}.{{ domain_name }}
       - Ingress LB IP: {{ load_balancer_ip }} (MetalLB → ingress-nginx :80/:443)
+      {% if enable_observability | default(false) | bool %}
+      - Grafana: {{ grafana_url }}
       - Prometheus: http://{{ load_balancer_ip }}:30090
+      {% endif %}
+      {% if enable_sample_app | default(false) | bool %}
+      - Sample App: https://{{ sample_app_name }}.{{ domain_name }}
+      {% endif %}
       
       ========================================
       END OF VALIDATION REPORT
@@ -163,9 +172,11 @@
       
       echo "Cert-Manager:"
       microk8s kubectl get pods -n {{ certmanager_namespace }} --no-headers | awk '{print $3}' | grep -v "Running" && echo "❌ Cert-manager pods not running" || echo "✅ Cert-manager pods running"
+      {% if enable_observability | default(false) | bool %}
       
       echo "Observability Stack:"
       microk8s kubectl get pods -n {{ prometheus_namespace }} --no-headers | awk '{print $3}' | grep -v "Running" && echo "❌ Some observability pods not running" || echo "✅ All observability pods running"
+      {% endif %}
       echo ""
       
       # Check certificates
@@ -215,7 +226,7 @@
       microk8s kubectl get all,configmaps,secrets,pvc,ingress,certificates --all-namespaces -o yaml > $BACKUP_DIR/all-resources.yaml
       
       # Backup specific namespaces
-      for namespace in {{ certmanager_namespace }} {{ prometheus_namespace }} {{ sample_app_namespace }} ingress production; do
+      for namespace in {{ certmanager_namespace }} ingress{% if enable_observability | default(false) | bool %} {{ prometheus_namespace }}{% endif %}{% if enable_sample_app | default(false) | bool %} {{ sample_app_namespace }}{% endif %} production; do
           microk8s kubectl get all,configmaps,secrets,pvc,ingress,certificates -n $namespace -o yaml > $BACKUP_DIR/namespace-$namespace.yaml
       done
       
@@ -275,6 +286,7 @@
     # Test DNS resolution
     microk8s kubectl run dns-test --image=busybox --rm -i --restart=Never -- \
       nslookup {{ sample_app_name }}.{{ domain_name }} || echo "DNS resolution test failed (expected if external DNS not configured)"
+  when: enable_sample_app | default(false) | bool
 
 - name: Display final setup summary
   debug:
@@ -282,10 +294,14 @@
       🎉 MicroK8s Production Cluster Setup Complete!
       
       📍 Access Points:
+      - Ingress (MetalLB): {{ load_balancer_ip }}:80/:443
+      {% if enable_observability | default(false) | bool %}
       - Grafana Dashboard: {{ grafana_url }} (admin/{{ grafana_admin_password }})
-      - Sample Application: https://{{ sample_app_name }}.{{ domain_name }}
-      - Ingress (MetalLB): https://{{ sample_app_name }}.{{ domain_name }} ({{ load_balancer_ip }}:443)
       - Prometheus: http://{{ load_balancer_ip }}:30090
+      {% endif %}
+      {% if enable_sample_app | default(false) | bool %}
+      - Sample Application: https://{{ sample_app_name }}.{{ domain_name }}
+      {% endif %}
       
       🛠️ Management Commands:
       - Health Check: /usr/local/bin/cluster-health-check.sh
@@ -293,10 +309,15 @@
       - Kubectl: microk8s kubectl
       
       📝 Next Steps:
-      1. Configure external DNS: {{ sample_app_name }}.{{ domain_name }}, {{ grafana_host }} → {{ load_balancer_ip }}
-      2. Update Grafana admin password
-      3. Set up monitoring alerts
-      4. Configure backup storage location
-      5. Review security policies
+      1. Point DNS A records for {{ domain_name }} → {{ load_balancer_ip }}
+      {% if enable_sample_app | default(false) | bool %}
+      2. Verify sample app: https://{{ sample_app_name }}.{{ domain_name }}
+      {% endif %}
+      {% if enable_observability | default(false) | bool %}
+      3. Update Grafana admin password
+      4. Set up monitoring alerts
+      {% endif %}
+      5. Configure backup storage location
+      6. Review security policies
       
       📊 Validation Report: /tmp/cluster-validation-report.txt

@@ -40,10 +40,14 @@ metallb_address_pool: "{{ load_balancer_ip }}-{{ load_balancer_ip }}"
 # Ingress configuration
 ingress_class: "nginx"
 ingress_controller_replicas: "{{ 1 if (groups['microk8s_nodes'] | default([]) | length | int) < 2 else 2 }}"
+# Single-node: bind ingress-nginx on the host network so :80/:443 answer on both
+# the node's public IPv4 (A) and IPv6 (AAAA). MetalLB only advertises IPv4; without
+# hostNetwork, Let's Encrypt HTTP-01 over AAAA reaches the host but not the solver.
+ingress_controller_host_network: "{{ (groups['microk8s_nodes'] | default([]) | length | int) < 2 }}"
 ingress_load_balancer_ip: "{{ load_balancer_ip }}"
 
 # Domain (override in inventory/hosts)
-domain_name: "{{ lookup('env', 'DOMAIN_NAME') | default('dev.taqseem.technovagancy.com', true) | trim }}"
+domain_name: technovagancy.com
 
 # Cert-manager configuration
 certmanager_version: "v1.13.3"
@@ -53,6 +57,10 @@ letsencrypt_environment: prod
 cert_manager_cluster_issuer: "letsencrypt-{{ letsencrypt_environment }}"
 cert_manager_replicas: "{{ 1 if (groups['microk8s_nodes'] | default([]) | length | int) < 2 else 2 }}"
 cluster_issuer_email: "{{ lookup('env', 'CLUSTER_ISSUER_EMAIL') | default('admin@technovagancy.com', true) | trim }}"
+
+# Optional stacks (set true in inventory for full profile)
+enable_observability: false
+enable_sample_app: false
 
 # Observability configuration
 # Logs: default = Loki + Promtail (observability.yml) + Grafana Explore.
@@ -75,15 +83,32 @@ sample_app_namespace: "default"
 sample_app_name: "hello-world"
 sample_app_replicas: 1
 
+# TLS reissue targets (built from enabled optional stacks)
+tls_reissue_ingresses: >-
+  {{
+    (
+      ([{'ns': sample_app_namespace, 'name': sample_app_name}] if (enable_sample_app | default(false) | bool) else [])
+      + ([{'ns': grafana_namespace, 'name': 'grafana'}] if (enable_observability | default(false) | bool) else [])
+    )
+  }}
+tls_reissue_certificates: >-
+  {{
+    (
+      ([{'ns': sample_app_namespace, 'tls_secret': sample_app_name ~ '-tls'}] if (enable_sample_app | default(false) | bool) else [])
+      + ([{'ns': grafana_namespace, 'tls_secret': 'grafana-tls'}] if (enable_observability | default(false) | bool) else [])
+    )
+  }}
+
 # DNS configuration
 dns_provider: "cloudflare"  # or route53, digitalocean, etc.
 
 # Canonical cluster name (kubectl context, local kubeconfig file, log labels).
-# Override: export CLUSTER_NAME=taqseem-prod  OR  cluster_name=... in inventory/hosts
-cluster_name: "{{ lookup('env', 'CLUSTER_NAME') | default('taqseem-dev', true) | trim }}"
+# Override in inventory/hosts or via -e cluster_name=...
+cluster_name: technova
 cluster_name_safe: "{{ cluster_name | lower | regex_replace('[^a-z0-9.-]', '-') | regex_replace('[-.]+', '-') | regex_replace('^[-.]+|[-.]+$','') }}"
 
 # Local kubeconfig (generated from cluster_name)
+kubeconfig_api_server: "{{ load_balancer_ip | default(ansible_host, true) }}"
 kubeconfig_context_name: "{{ cluster_name_safe }}"
 kubeconfig_cluster_name: "{{ cluster_name_safe }}-cluster"
 kubeconfig_user_name: "{{ cluster_name_safe }}-admin"

@@ -6,6 +6,33 @@
     # Configure cluster CIDR if needed
     # This will be expanded based on specific requirements
 
+- name: Add public API server IP to MicroK8s TLS certificate SANs
+  shell: |
+    set -eu
+    API_IP="{{ kubeconfig_api_server | default(load_balancer_ip) | default(ansible_host, true) }}"
+    CSR="/var/snap/microk8s/current/certs/csr.conf"
+    TEMPLATE="/var/snap/microk8s/current/certs/csr.conf.template"
+    RENDERED="/var/snap/microk8s/current/certs/csr.conf.rendered"
+    if [ -z "$API_IP" ] || [ "$API_IP" = "127.0.0.1" ]; then
+      exit 0
+    fi
+    if grep -q "$API_IP" "$CSR"; then
+      echo "API IP $API_IP already in csr.conf"
+      exit 0
+    fi
+    LAST_IP_NUM=$(grep -oE '^IP\.[0-9]+' "$CSR" | awk -F. '{print $2}' | sort -n | tail -1)
+    NEXT_IP_NUM=$((LAST_IP_NUM + 1))
+    echo "IP.${NEXT_IP_NUM} = ${API_IP}" >> "$CSR"
+    if grep -q "#MOREIPS" "$TEMPLATE"; then
+      EXTRA=$(grep '^IP\.' "$CSR" | grep -v 'IP\.1 \|IP\.2 ')
+      sed -i "s/#MOREIPS/${EXTRA}/" "$TEMPLATE"
+    fi
+    cp "$CSR" "$RENDERED"
+    microk8s refresh-certs --cert server.crt
+  register: microk8s_api_cert_sans
+  changed_when: "'Creating new certificates' in microk8s_api_cert_sans.stdout"
+  failed_when: microk8s_api_cert_sans.rc != 0
+
 - name: Enable high availability (if multiple nodes)
   shell: |
     # This will be implemented when we have multiple nodes

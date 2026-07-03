@@ -1,8 +1,7 @@
 # Configuration file for dnsmasq for MicroK8s cluster
 
-# Listen on local interfaces only
+# Listen on loopback only (load_balancer_ip is often a cloud NAT address not on a local NIC)
 listen-address=127.0.0.1
-listen-address={{ load_balancer_ip }}
 
 # Domain configuration
 domain={{ domain_name }}

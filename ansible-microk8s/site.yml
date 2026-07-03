@@ -30,12 +30,15 @@
     
     - name: Include enhanced ingress with observability setup tasks
       import_tasks: tasks/ingress_observability.yml
+      tags: [ingress]
     
     - name: Include cert-manager setup tasks
       import_tasks: tasks/cert_manager.yml
+      tags: [cert_manager]
 
     - name: Reissue Ingress TLS certificates for active ClusterIssuer
       import_tasks: tasks/tls_reissue.yml
+      when: (enable_observability | default(false) | bool) or (enable_sample_app | default(false) | bool)
     
     # Optional Elasticsearch/Kibana stack (heavy; Loki in observability.yml covers most logging needs)
     - name: Include comprehensive log aggregation setup tasks
@@ -44,9 +47,11 @@
     
     - name: Include observability stack setup tasks
       import_tasks: tasks/observability.yml
+      when: enable_observability | default(false) | bool
     
     - name: Deploy sample application using Helm
       import_tasks: tasks/sample_app_helm.yml
+      when: enable_sample_app | default(false) | bool
     
     - name: Include validation tasks
       import_tasks: tasks/validation.yml
